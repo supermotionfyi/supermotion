@@ -547,6 +547,7 @@ struct Cache {
     focus_pipelines: FxHashMap<PipelineKey, wgpu::RenderPipeline>,
     custom_pipelines: FxHashMap<CustomPipelineKey, (wgpu::RenderPipeline, u64, VertexReads)>,
     custom_order: BTreeMap<u64, CustomPipelineKey>,
+    vertex_reads: ReadsCache,
     custom_clock: u64,
     custom_pipeline_compiles: usize,
     prune_meshes_at: usize,
@@ -891,7 +892,7 @@ struct PreparedFrame {
     bloom: Option<PreparedBloom>,
     refraction_levels: Option<u32>,
     soft: Option<SoftDepth>,
-    scene_depth: bool,
+    depth_readers: Vec<bool>,
     reflectors: Vec<PreparedReflector>,
     contacts: Vec<PreparedContact>,
     tone_bytes: [u8; TONE_BYTES],
@@ -4376,7 +4377,11 @@ impl GpuRenderer {
             bloom,
             refraction_levels,
             soft,
-            scene_depth,
+            depth_readers: if scene_depth {
+                custom_shaders.iter().map(|(key, ..)| key.depth_samples().is_some()).collect()
+            } else {
+                Vec::new()
+            },
             reflectors,
             contacts,
             tone_bytes,
@@ -4970,7 +4975,7 @@ impl GpuRenderer {
                         let mut active: Option<PipelineKey> = None;
                         let mut active_custom: Option<usize> = None;
                         let mut active_stencil_ref: Option<u32> = None;
-                        let mut bound_mesh: Option<usize> = None;
+                        let mut bound = Bound::default();
                         for (draw_idx, (draw, group)) in prepared.draws.iter().zip(&draw_groups).enumerate() {
                             if draw.pipeline.is_transparent() != transparent
                                 || matches!(
@@ -5016,7 +5021,7 @@ impl GpuRenderer {
                                 world_buffer.as_ref(),
                                 instance_buffer.as_ref(),
                                 draw.draw_offset,
-                                &mut bound_mesh,
+                                &mut bound,
                             );
                         }
                     }
@@ -5152,7 +5157,7 @@ impl GpuRenderer {
                         } else {
                             &prepared.pipelines[&first_key]
                         });
-                        let mut bound_mesh: Option<usize> = None;
+                        let mut bound = Bound::default();
                         for (reflector, snap_group) in prepared.reflectors.iter().zip(&reflect_groups) {
                             pass.set_bind_group(2, snap_group, &[]);
                             record(
@@ -5162,7 +5167,7 @@ impl GpuRenderer {
                                 world_buffer.as_ref(),
                                 instance_buffer.as_ref(),
                                 reflector.draw.draw_offset,
-                                &mut bound_mesh,
+                                &mut bound,
                             );
                         }
                     }
@@ -5173,7 +5178,7 @@ impl GpuRenderer {
                         } else {
                             &prepared.pipelines[&first_key]
                         });
-                        let mut bound_mesh: Option<usize> = None;
+                        let mut bound = Bound::default();
                         for (contact, map_group) in prepared.contacts.iter().zip(&contact_groups) {
                             pass.set_bind_group(2, map_group, &[]);
                             record(
@@ -5183,7 +5188,7 @@ impl GpuRenderer {
                                 world_buffer.as_ref(),
                                 instance_buffer.as_ref(),
                                 contact.draw.draw_offset,
-                                &mut bound_mesh,
+                                &mut bound,
                             );
                         }
                     }
@@ -5193,7 +5198,7 @@ impl GpuRenderer {
                     let mut active: Option<PipelineKey> = None;
                     let mut active_custom: Option<usize> = None;
                     let mut active_stencil_ref: Option<u32> = None;
-                    let mut bound_mesh: Option<usize> = None;
+                    let mut bound = Bound::default();
                     for (draw_idx, (draw, group)) in prepared.draws.iter().zip(&draw_groups).enumerate() {
                         if draw.pipeline.is_transparent() != transparent {
                             continue;
@@ -5242,7 +5247,7 @@ impl GpuRenderer {
                             world_buffer.as_ref(),
                             instance_buffer.as_ref(),
                             draw.draw_offset,
-                            &mut bound_mesh,
+                            &mut bound,
                         );
                     }
                 }
@@ -5326,7 +5331,7 @@ impl GpuRenderer {
                 let mut active: Option<PipelineKey> = None;
                 let mut active_custom: Option<usize> = None;
                 let mut active_stencil_ref: Option<u32> = None;
-                let mut bound_mesh: Option<usize> = None;
+                let mut bound = Bound::default();
                 for (draw_idx, (draw, group)) in prepared.draws.iter().zip(&draw_groups).enumerate() {
                     if !draw.pipeline.is_transparent() {
                         continue;
@@ -5350,7 +5355,7 @@ impl GpuRenderer {
                         if let Some(sg) = shader_groups_slice.get(draw_idx).and_then(Option::as_ref) {
                             pass.set_bind_group(2, sg, &[shader_offset]);
                         }
-                        if prepared.scene_depth {
+                        if prepared.depth_readers.get(idx) == Some(&true) {
                             pass.set_bind_group(3, soft_group.as_ref(), &[]);
                         }
                     } else if active != Some(draw.pipeline_key) {
@@ -5386,7 +5391,7 @@ impl GpuRenderer {
                         world_buffer.as_ref(),
                         instance_buffer.as_ref(),
                         draw.draw_offset,
-                        &mut bound_mesh,
+                        &mut bound,
                     );
                 }
             }
@@ -5746,7 +5751,7 @@ impl GpuRenderer {
         shader_groups: &[Option<wgpu::BindGroup>],
         (world_buffer, instance_buffer): (Option<&WorldBuffers>, Option<&BufferSpan>),
     ) {
-        let mut bound_mesh: Option<usize> = None;
+        let mut bound = Bound::default();
         let mut active: Option<(bool, bool, Option<usize>)> = None;
         for (draw_idx, instances) in casters {
             let draw = &prepared.draws[draw_idx];
@@ -5779,7 +5784,7 @@ impl GpuRenderer {
                 instance_buffer,
                 draw.draw_offset,
                 instances,
-                &mut bound_mesh,
+                &mut bound,
             );
         }
     }
@@ -5794,10 +5799,10 @@ impl GpuRenderer {
         wanted: &mut Vec<(ScenePass, PipelineKey)>,
     ) {
         for &HullSource { draw: at, mesh, matrix, material } in sources {
-            let Some(outline) = outline::drawn(material, mesh) else { continue };
             let (DrawMesh::Static(filled) | DrawMesh::Instanced { geometry: filled, .. }) = &draws[at].mesh else {
                 continue;
             };
+            let Some(outline) = outline::drawn(material, mesh, || filled.has_vertex_alpha) else { continue };
             let geometry = if material.flat_shading {
                 let held = self.cache_read().get_geometry(mesh, Shape::Smooth);
                 held.unwrap_or_else(|| self.cache_write().geometry(&self.device, mesh, Shape::Smooth))
@@ -5805,13 +5810,12 @@ impl GpuRenderer {
                 filled.clone()
             };
             let normals = self.weld_buffer(mesh, outline.normals_of(mesh));
-            let (instances, model, mirrored) = match &draws[at].mesh {
+            let (instances, mirrored) = match &draws[at].mesh {
                 DrawMesh::Instanced { instances, .. } => {
                     let first = &instance_floats[instances.start as usize * INSTANCE_FLOATS..][..16];
-                    let mirrored = Mat4::from_cols_slice(first).determinant() < 0.0;
-                    (Some(instances.clone()), Mat4::IDENTITY, mirrored)
+                    (Some(instances.clone()), Mat4::from_cols_slice(first).determinant() < 0.0)
                 }
-                _ => (None, *matrix, matrix.determinant() < 0.0),
+                _ => (None, matrix.determinant() < 0.0),
             };
             let pipeline = match (instances.is_some(), mirrored) {
                 (false, false) => PipelineKind::Outline,
@@ -5827,19 +5831,16 @@ impl GpuRenderer {
                 depth_write: true,
                 color_write: true,
                 polygon_offset: None,
-                stencil: None,
+                stencil: material.stencil().map(outline::tested),
                 depth_format: frame.depth_format,
                 soft: false,
             };
-            let mut ink = Material {
-                color: outline.color.extend(1.0),
-                unlit: true,
-                clip_plane: material.clip_plane,
-                ..Material::default()
-            };
-            ink.set_clip_planes(material.clip_planes().to_vec());
             let draw_offset = draw_bytes.len() as u32;
-            push_draw(draw_bytes, &ink, &model, mirrored, frame.alignment);
+            let filled_at = draws[at].draw_offset as usize;
+            draw_bytes.extend_from_within(filled_at..filled_at + frame.alignment as usize);
+            let color = outline.color.extend(1.0).to_array();
+            let patch = &mut draw_bytes[draw_offset as usize + DRAW_COLOR_OFFSET..][..size_of_val(&color)];
+            patch.copy_from_slice(bytemuck::cast_slice(&color));
             let scale = outline.pixel_scale(&frame.projection, frame.layout_height);
             let settings = [scale, outline.max_width.unwrap_or(f32::MAX), outline.variation, 0.0];
             let patch = &mut draw_bytes[draw_offset as usize + DRAW_EXTRA_PARAMS_OFFSET..][..size_of_val(&settings)];
@@ -5863,7 +5864,7 @@ impl GpuRenderer {
                 shader_maps: None,
                 pipeline,
                 pipeline_key,
-                stencil_ref: None,
+                stencil_ref: source.stencil_ref,
                 render_order: source.render_order,
                 casts_shadow: false,
                 clipped: source.clipped,
@@ -5892,6 +5893,7 @@ impl GpuRenderer {
             },
         );
         let mut cache = self.cache_write();
+        cache.prune_welds();
         cache.welds.entry(key).or_insert((Arc::downgrade(mesh), normals, buffer)).2.clone()
     }
 
@@ -7041,6 +7043,25 @@ fn vertex_reads(shader: &ShaderMaterial) -> VertexReads {
         .ok()
         .and_then(|module| vertex_input_reads(&module))
         .unwrap_or(VertexReads::ALL)
+}
+
+type ReadsCache = FxHashMap<(Arc<str>, Arc<str>), VertexReads>;
+
+const MAX_HELD_READS: usize = 256;
+
+fn cached_vertex_reads(held: &mut ReadsCache, shader: &ShaderMaterial) -> VertexReads {
+    let Some(vertex) = &shader.vertex_wgsl else { return VertexReads::default() };
+    if shader.surface || shader.point_attrs.is_some() {
+        return VertexReads::default();
+    }
+    let key = (vertex.clone(), shader.wgsl.clone());
+    if let Some(&reads) = held.get(&key) {
+        return reads;
+    }
+    if held.len() >= MAX_HELD_READS {
+        held.clear();
+    }
+    *held.entry(key).or_insert_with(|| vertex_reads(shader))
 }
 
 fn vertex_input_reads(module: &wgpu::naga::Module) -> Option<VertexReads> {
@@ -9146,15 +9167,19 @@ fn ssao_wgsl(use_imm: bool, use_subgroups: bool) -> Cow<'static, str> {
 }
 
 impl Cache {
+    fn prune_welds(&mut self) {
+        if self.welds.len() >= self.prune_welds_at.max(FIRST_PRUNE) {
+            self.welds.retain(|_, (mesh, normals, _)| mesh.strong_count() > 0 && Arc::strong_count(normals) > 1);
+            self.prune_welds_at = (self.welds.len() * 2).max(FIRST_PRUNE);
+        }
+    }
+
     fn maybe_prune(&mut self) {
         if self.meshes.len() >= self.prune_meshes_at.max(FIRST_PRUNE) {
             self.meshes.retain(|_, (mesh, _)| mesh.strong_count() > 0);
             self.prune_meshes_at = (self.meshes.len() * 2).max(FIRST_PRUNE);
         }
-        if self.welds.len() >= self.prune_welds_at.max(FIRST_PRUNE) {
-            self.welds.retain(|_, (mesh, ..)| mesh.strong_count() > 0);
-            self.prune_welds_at = (self.welds.len() * 2).max(FIRST_PRUNE);
-        }
+        self.prune_welds();
         if self.bounds.len() >= self.prune_bounds_at.max(FIRST_PRUNE) {
             self.bounds.retain(|_, (mesh, _)| mesh.strong_count() > 0);
             self.prune_bounds_at = (self.bounds.len() * 2).max(FIRST_PRUNE);
@@ -9474,7 +9499,7 @@ impl Cache {
             self.custom_order.insert(self.custom_clock, key);
             return Ok(self.custom_pipelines[&key].0.clone());
         }
-        let reads = vertex_reads(shader);
+        let reads = cached_vertex_reads(&mut self.vertex_reads, shader);
         let wgsl = compose_depth_wgsl(shader, reads, key.depth_samples());
         let pipe = renderer.with_compile_stack(|| renderer.compile_custom_pipeline(&wgsl, key))?;
         renderer.unsaved_pipelines.store(true, Ordering::Relaxed);
@@ -9891,6 +9916,13 @@ fn sampler_key(texture: Option<&Texture>) -> SamplerKey {
     })
 }
 
+#[derive(Default)]
+struct Bound {
+    mesh: Option<usize>,
+    normals: Option<wgpu::Buffer>,
+    instanced_hull: bool,
+}
+
 fn record(
     pass: &mut wgpu::RenderPass<'_>,
     draw: &PreparedDraw,
@@ -9898,10 +9930,10 @@ fn record(
     world_buffer: Option<&WorldBuffers>,
     instance_buffer: Option<&BufferSpan>,
     offset: u32,
-    bound_mesh: &mut Option<usize>,
+    bound: &mut Bound,
 ) {
     let instances = draw.instances();
-    record_instances(pass, draw, group, world_buffer, instance_buffer, offset, instances, bound_mesh);
+    record_instances(pass, draw, group, world_buffer, instance_buffer, offset, instances, bound);
 }
 
 fn record_instances(
@@ -9912,18 +9944,18 @@ fn record_instances(
     instance_buffer: Option<&BufferSpan>,
     offset: u32,
     instances: std::ops::Range<u32>,
-    bound_mesh: &mut Option<usize>,
+    bound: &mut Bound,
 ) {
     pass.set_bind_group(1, group, &[offset]);
     match &draw.mesh {
         DrawMesh::Static(geometry) => {
             let key = Arc::as_ptr(geometry) as usize;
-            if *bound_mesh != Some(key) {
+            if bound.mesh != Some(key) {
                 pass.set_vertex_buffer(0, geometry.vertices.slice(..));
                 if let Some(indices) = &geometry.indices {
                     pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
                 }
-                *bound_mesh = Some(key);
+                bound.mesh = Some(key);
             }
             match &geometry.indices {
                 Some(_) => pass.draw_indexed(draw.range.clone(), 0, 0..1),
@@ -9933,14 +9965,15 @@ fn record_instances(
         DrawMesh::Instanced { geometry, .. } => {
             if let Some(inst_buf) = instance_buffer {
                 let key = Arc::as_ptr(geometry) as usize;
-                if *bound_mesh != Some(key) {
+                if bound.mesh != Some(key) {
                     pass.set_vertex_buffer(0, geometry.vertices.slice(..));
                     if let Some(indices) = &geometry.indices {
                         pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
                     }
-                    *bound_mesh = Some(key);
+                    bound.mesh = Some(key);
                 }
                 pass.set_vertex_buffer(1, inst_buf.slice());
+                bound.normals = None;
                 match &geometry.indices {
                     Some(_) => pass.draw_indexed(draw.range.clone(), 0, instances),
                     None => pass.draw(draw.range.clone(), instances),
@@ -9949,18 +9982,24 @@ fn record_instances(
         }
         DrawMesh::Hull { geometry, normals, instances: held } => {
             let key = Arc::as_ptr(geometry) as usize;
-            if *bound_mesh != Some(key) {
+            if bound.mesh != Some(key) {
                 pass.set_vertex_buffer(0, geometry.vertices.slice(..));
                 if let Some(indices) = &geometry.indices {
                     pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
                 }
-                *bound_mesh = Some(key);
+                bound.mesh = Some(key);
             }
-            pass.set_vertex_buffer(1, normals.slice(..));
+            if bound.normals.as_ref() != Some(normals) {
+                pass.set_vertex_buffer(1, normals.slice(..));
+                bound.normals = Some(normals.clone());
+            }
             match (held, instance_buffer) {
                 (None, _) => pass.draw_indexed(draw.range.clone(), 0, 0..1),
                 (Some(_), Some(buffer)) => {
-                    pass.set_vertex_buffer(2, buffer.slice());
+                    if !bound.instanced_hull {
+                        pass.set_vertex_buffer(2, buffer.slice());
+                        bound.instanced_hull = true;
+                    }
                     pass.draw_indexed(draw.range.clone(), 0, instances);
                 }
                 (Some(_), None) => {}
@@ -9968,10 +10007,10 @@ fn record_instances(
         }
         DrawMesh::World => {
             if let Some(WorldBuffers { vertices, indices }) = world_buffer {
-                if *bound_mesh != Some(0) {
+                if bound.mesh != Some(0) {
                     pass.set_vertex_buffer(0, vertices.slice());
                     pass.set_index_buffer(indices.slice(), wgpu::IndexFormat::Uint32);
-                    *bound_mesh = Some(0);
+                    bound.mesh = Some(0);
                 }
                 pass.draw_indexed(draw.range.clone(), 0, 0..1);
             }
@@ -10987,6 +11026,7 @@ fn shadow_face_is_empty(layer: &ShadowLayer, has_casters_in_frustum: bool) -> bo
 }
 
 const DRAW_MODEL_END: usize = 64;
+const DRAW_COLOR_OFFSET: usize = 128;
 const DRAW_EXTRA_PARAMS_OFFSET: usize = 560;
 const DRAW_FLAGS_W_OFFSET: usize = 348;
 const DRAW_CLIP_PLANE_OFFSET: usize = 352;
@@ -12751,6 +12791,20 @@ mod tests {
         let frame =
             renderer.encode_and_submit(&shadowed_scene(1), 64, 64).and_then(|image| image.read(&device, &queue));
         assert!(frame.is_err());
+    }
+
+    #[test]
+    fn welded_normals_nobody_holds_leave_the_graphics_card() {
+        let Some((device, queue)) = open_device() else {
+            return;
+        };
+        let renderer = GpuRenderer::new(&device, &queue).expect("a renderer");
+        let mesh = Arc::new(primitive("box", &[1.0, 1.0, 1.0]).expect("a box"));
+        for _ in 0..200 {
+            renderer.weld_buffer(&mesh, vec![Vec4::Y; mesh.positions.len()].into());
+        }
+        let held = renderer.cache_read().welds.len();
+        assert!(held < 20, "{held} weld buffers for one live mesh");
     }
 
     fn shadowed_scene(antialias: u32) -> Scene {

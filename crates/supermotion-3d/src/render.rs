@@ -796,7 +796,9 @@ fn ink(
         Object::InstancedMesh { mesh, matrix, material, instances } => (mesh, matrix, material, Some(instances)),
         _ => return Ok(false),
     };
-    let Some(outline) = outline::drawn(material, mesh).filter(|_| instances.is_none_or(|list| !list.is_empty())) else {
+    let Some(outline) = outline::drawn(material, mesh, || mesh.colors.iter().any(|color| color.w < 1.0))
+        .filter(|_| instances.is_none_or(|list| !list.is_empty()))
+    else {
         return Ok(false);
     };
     let mut flat = Material {
@@ -808,6 +810,8 @@ fn ink(
         ..Material::default()
     };
     flat.set_clip_planes(material.clip_planes().to_vec());
+    flat.set_stencil(material.stencil().map(outline::tested));
+    flat.set_render_order(material.render_order());
     let index = materials.len() as u32;
     materials.push(flat);
     let scale = outline.pixel_scale(projection, layout_height);

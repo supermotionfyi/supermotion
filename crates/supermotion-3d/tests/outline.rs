@@ -206,6 +206,75 @@ fn outline_false_and_a_material_outline_win_over_the_mesh() -> Result<()> {
 }
 
 #[test]
+fn the_ink_obeys_color_write_and_the_stencil_test() -> Result<()> {
+    for material in [r#""colorWrite":false"#, r#""stencil":{"func":"never"}"#] {
+        let object = cube(turned(), &format!(r#""material":{{"unlit":true,{material}}},{OUTLINE}"#));
+        assert_eq!(count(&render(&scene(&object)?, SIZE, SIZE, 0)?, INK), 0, "{material}");
+    }
+    let passing = cube(turned(), &format!(r#""material":{{"unlit":true,"stencil":{{"func":"always"}}}},{OUTLINE}"#));
+    assert!(count(&render(&scene(&passing)?, SIZE, SIZE, 0)?, INK) > 300);
+    Ok(())
+}
+
+#[test]
+fn fur_keeps_the_base_material_outline_choice() -> Result<()> {
+    let fur = r#""fur":{"length":0.1,"shells":4}"#;
+    let off = cube(Mat4::IDENTITY, &format!(r#""material":{{"outline":false}},{fur},{OUTLINE}"#));
+    assert!(
+        scene(&off)?
+            .objects
+            .iter()
+            .all(|object| !matches!(object, Object::Mesh { material, .. } if material.outline().is_some()))
+    );
+    let own = cube(Mat4::IDENTITY, &format!(r#""material":{{"outline":{{"width":4}}}},{fur}"#));
+    let inked = scene(&own)?
+        .objects
+        .iter()
+        .filter(|object| matches!(object, Object::Mesh { material, .. } if material.outline().is_some()))
+        .count();
+    assert_eq!(inked, 1);
+    Ok(())
+}
+
+#[derive(Default)]
+struct Keyed(usize);
+
+impl Assets for Keyed {
+    fn model(&mut self, src: &str) -> Result<Arc<Vec<ModelPart>>> {
+        Files.model(src)
+    }
+
+    fn texture(&mut self, src: &str) -> Result<Arc<Texture>> {
+        Files.texture(src)
+    }
+
+    fn mesh(&mut self, _: supermotion_3d::MeshKey, build: &mut dyn FnMut() -> Result<Mesh>) -> Result<Arc<Mesh>> {
+        self.0 += 1;
+        build().map(Arc::new)
+    }
+}
+
+#[test]
+fn a_coloured_primitive_is_only_cached_when_an_outline_is_on() -> Result<()> {
+    let colors = format!(r#""colors":[{}]"#, vec!["[1,0,0,1]"; 24].join(","));
+    let lookups = |more: &str| -> Result<usize> {
+        let mut assets = Keyed::default();
+        let object = cube(Mat4::IDENTITY, &format!("{colors},{more}"));
+        parse_scene(
+            &format!(
+                r#"{{"camera":{{"position":[0,0,4],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100}},"environment":"none","objects":[{object}]}}"#
+            ),
+            &mut assets,
+        )?;
+        Ok(assets.0)
+    };
+    assert_eq!(lookups(OUTLINE)?, 2);
+    assert_eq!(lookups(r#""meshOutline":false"#)?, 1);
+    assert_eq!(lookups(r#""material":{"outline":false}"#)?, 1);
+    Ok(())
+}
+
+#[test]
 fn max_width_caps_the_ink_in_world_units() -> Result<()> {
     let capped = format!(r##"{PAINT},"meshOutline":{{"width":20,"color":[1,0,0],"maxWidth":0.02}}"##);
     let image = render(&scene(&cube(Mat4::IDENTITY, &capped))?, SIZE, SIZE, 0)?;
@@ -334,6 +403,42 @@ mod gpu {
             assert!(off <= most, "scene {index}: {off} pixels differ, ink {ink} against {theirs}");
             assert_eq!(shot(&gpu, scene)?.rgba, drawn.rgba, "scene {index}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn the_gpu_ink_obeys_color_write_and_the_stencil_test() -> Result<()> {
+        let Some(gpu) = renderer()? else { return Ok(()) };
+        for material in [r#""colorWrite":false"#, r#""stencil":{"func":"never"}"#] {
+            let object = cube(turned(), &format!(r#""material":{{"unlit":true,{material}}},{OUTLINE}"#));
+            assert_eq!(count(&shot(&gpu, &scene(&object)?)?, INK), 0, "{material}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hulls_between_other_instanced_draws_keep_their_own_streams() -> Result<()> {
+        let Some(gpu) = renderer()? else { return Ok(()) };
+        let pair = |y: f32| {
+            format!(
+                r#""instances":{{"matrices":[{},{}]}}"#,
+                matrix(Mat4::from_translation(Vec3::new(-0.8, y, 0.0)) * turned()),
+                matrix(Mat4::from_translation(Vec3::new(0.8, y, 0.0))),
+            )
+        };
+        let small = Mat4::from_scale(Vec3::splat(0.5));
+        let objects = [
+            cube(Mat4::IDENTITY, &format!("{},{PAINT},{OUTLINE}", pair(1.2))),
+            cube(Mat4::IDENTITY, &format!("{},{PAINT}", pair(-1.2))),
+            cube(Mat4::from_translation(Vec3::new(-0.6, 0.0, 0.0)) * small, &format!("{PAINT},{OUTLINE}")),
+            cube(Mat4::from_translation(Vec3::new(0.6, 0.0, 0.0)) * small, &format!("{PAINT},{OUTLINE}")),
+        ]
+        .join(",");
+        let scene = scene_at(6.0, 1, &objects, "")?;
+        let (cpu, drawn) = (render(&scene, SIZE, SIZE, 0)?, shot(&gpu, &scene)?);
+        assert!(count(&drawn, INK) > 200);
+        let off = differing(&cpu, &drawn, 8);
+        assert!(off <= 120, "{off} pixels differ");
         Ok(())
     }
 

@@ -582,7 +582,7 @@ fn drawables(value: &Value, index: usize, assets: &mut dyn Assets, out: &mut Vec
     let cast = flag(fields.get("castShadow"), "castShadow", true).map_err(fail)?;
     let receive = flag(fields.get("receiveShadow"), "receiveShadow", true).map_err(fail)?;
     let start = out.len();
-    let mut locals = Vec::new();
+    let mut locals: Vec<Local> = Vec::new();
     shapes(fields, component, index, assets, out, &mut locals)?;
     bend_objects(fields, &mut out[start..], assets).map_err(fail)?;
     cut_objects(fields, start, assets, out).map_err(fail)?;
@@ -631,7 +631,13 @@ fn parse_outline(value: &Value) -> Result<OutlineSlot> {
     Ok(OutlineSlot::On(outline))
 }
 
-fn outline_objects(fields: &Map<String, Value>, locals: &[Mat4], objects: &mut [Object]) -> Result<()> {
+struct Local {
+    rest: Arc<Mesh>,
+    at_rest: Mat4,
+    posed: Mat4,
+}
+
+fn outline_objects(fields: &Map<String, Value>, locals: &[Local], objects: &mut [Object]) -> Result<()> {
     let whole = given(fields, "meshOutline").map(parse_outline).transpose()?;
     let mut outlined = Vec::new();
     for (index, object) in objects.iter_mut().enumerate() {
@@ -653,19 +659,34 @@ fn outline_objects(fields: &Map<String, Value>, locals: &[Mat4], objects: &mut [
         }
     }
     let Some(&(_, _, first)) = outlined.first() else { return Ok(()) };
+    if locals.is_empty() && outlined.len() == 1 {
+        return Ok(());
+    }
     let shared = outlined.iter().all(|(_, _, matrix)| *matrix == first);
-    let local = |index: usize| locals.get(index).copied().or_else(|| shared.then_some(Mat4::IDENTITY));
-    let together: Option<Vec<_>> =
-        outlined.iter().map(|(index, mesh, _)| local(*index).map(|local| (mesh.clone(), local))).collect();
-    let normals: Vec<_> = match together {
-        Some(parts) => outline::welded(&parts),
-        None => outlined.iter().flat_map(|(_, mesh, _)| outline::welded(&[(mesh.clone(), Mat4::IDENTITY)])).collect(),
-    };
-    for ((index, mesh, _), normals) in outlined.iter().zip(normals) {
-        if let Some(Object::Mesh { material, .. } | Object::InstancedMesh { material, .. }) = objects.get_mut(*index)
-            && let Some(outline) = material.outline_mut()
-        {
-            outline.normals = Some((Arc::as_ptr(mesh) as usize, normals));
+    let (mut rigid, mut posed, mut alone) = (Vec::new(), Vec::new(), Vec::new());
+    for (index, mesh, _) in &outlined {
+        let part = (*index, mesh.clone());
+        match locals.get(*index) {
+            Some(local) if Arc::ptr_eq(&local.rest, mesh) && local.at_rest.determinant() != 0.0 => {
+                rigid.push((part, local.at_rest));
+            }
+            Some(local) => posed.push((part, local.posed)),
+            None if shared => posed.push((part, Mat4::IDENTITY)),
+            None => alone.push((part, Mat4::IDENTITY)),
+        }
+    }
+    for group in [rigid, posed].into_iter().chain(alone.into_iter().map(|part| vec![part])) {
+        if group.is_empty() {
+            continue;
+        }
+        let (held, parts): (Vec<usize>, Vec<_>) =
+            group.into_iter().map(|((index, mesh), local)| (index, (mesh, local))).unzip();
+        for ((index, normals), (mesh, _)) in held.into_iter().zip(outline::welded(&parts)).zip(&parts) {
+            if let Some(Object::Mesh { material, .. } | Object::InstancedMesh { material, .. }) = objects.get_mut(index)
+                && let Some(outline) = material.outline_mut()
+            {
+                outline.normals = Some((Arc::as_ptr(mesh) as usize, normals));
+            }
         }
     }
     Ok(())
@@ -1371,7 +1392,7 @@ fn shapes(
     index: usize,
     assets: &mut dyn Assets,
     out: &mut Vec<Object>,
-    locals: &mut Vec<Mat4>,
+    locals: &mut Vec<Local>,
 ) -> Result<()> {
     let fail = |error: Error| Error::new(format!("{component}: {}", error.message()));
     let Some(matrix) = baked_placement(fields, assets).map_err(fail)? else { return Ok(()) };
@@ -1399,10 +1420,25 @@ fn shapes(
                 let mut cloned = (*mesh).clone();
                 cloned.colors = colors;
                 cloned.check().map_err(fail)?;
-                let outlined = given(fields, "meshOutline").is_some()
-                    || fields.get("material").and_then(|material| material.get("outline")).is_some();
+                let on =
+                    |value: Option<&Value>| value.is_some_and(|value| !value.is_null() && *value != Value::Bool(false));
+                let outlined = on(fields.get("meshOutline"))
+                    || on(fields.get("material").and_then(|material| material.get("outline")));
                 mesh = if outlined {
-                    let key = MeshKey::hashed("colored", mesh_digest(&cloned));
+                    let mut hasher = blake3::Hasher::new();
+                    hasher.update(&(geometry_name.len() as u64).to_le_bytes());
+                    hasher.update(geometry_name.as_bytes());
+                    with_primitive_args(fields, &fail, |args| {
+                        hasher.update(&(args.len() as u64).to_le_bytes());
+                        args.iter().for_each(|arg| {
+                            hasher.update(&arg.to_bits().to_le_bytes());
+                        });
+                        Ok(())
+                    })?;
+                    cloned.colors.iter().flat_map(|color| color.to_array()).for_each(|channel| {
+                        hasher.update(&channel.to_bits().to_le_bytes());
+                    });
+                    let key = MeshKey::hashed("colored", *hasher.finalize().as_bytes());
                     assets.mesh(key, &mut || Ok(std::mem::take(&mut cloned))).map_err(fail)?
                 } else {
                     Arc::new(cloned)
@@ -1591,13 +1627,23 @@ fn shapes(
             };
             out.reserve(posed.len());
             let first = out.len();
-            for (part, material) in posed.iter().zip(&materials) {
+            let inked = request.cut.is_none()
+                && (given(fields, "meshOutline").is_some() || materials.iter().any(|held| held.outline().is_some()));
+            let rest = if inked {
+                let rest = request.rest(src, assets).map_err(fail)?;
+                Some(if levels > 0 { subdivided_parts(&rest, levels, assets).map_err(fail)? } else { rest })
+            } else {
+                None
+            };
+            for (index, (part, material)) in posed.iter().zip(&materials).enumerate() {
                 if request.cut.is_some() && part.mesh.indices.is_empty() {
                     continue;
                 }
                 check_projection(&part.mesh, material).map_err(fail)?;
                 let material = material.clone();
-                locals.push(part.matrix);
+                if let Some(rest) = rest.as_ref().and_then(|rest| rest.get(index)) {
+                    locals.push(Local { rest: rest.mesh.clone(), at_rest: rest.matrix, posed: part.matrix });
+                }
                 let (mesh, matrix) = (part.mesh.clone(), matrix * part.matrix);
                 match &instances {
                     None => out.push(Object::Mesh { mesh, matrix, material }),

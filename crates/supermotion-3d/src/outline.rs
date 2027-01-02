@@ -1,13 +1,15 @@
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
 use glam::{Mat3, Mat4, Vec3, Vec4};
 
 use crate::error::{Error, Result};
-use crate::scene::{AlphaMode, Blending, Material, Mesh};
+use crate::scene::{AlphaMode, Blending, Material, Mesh, StencilOp, StencilState};
 
 const MITER_FLOOR: f32 = 0.5;
 const FIRST_PRUNE: usize = 8;
+const BUDGET: usize = 1 << 22;
 
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -76,10 +78,24 @@ pub(crate) fn conflict(material: &Material) -> Option<&'static str> {
     .find_map(|(name, present)| present.then_some(name))
 }
 
-pub(crate) fn drawn<'a>(material: &'a Material, mesh: &Mesh) -> Option<&'a Outline> {
+pub(crate) fn drawn<'a>(
+    material: &'a Material,
+    mesh: &Mesh,
+    vertex_alpha: impl FnOnce() -> bool,
+) -> Option<&'a Outline> {
     let outline = material.outline()?;
-    let faded = material.alpha_mode == AlphaMode::Auto && mesh.colors.iter().any(|color| color.w < 1.0);
-    (!material.is_transparent() && !faded && !mesh.indices.is_empty()).then_some(outline)
+    let hidden = material.is_transparent() || !material.color_write() || mesh.indices.is_empty();
+    (!hidden && !(material.alpha_mode == AlphaMode::Auto && vertex_alpha())).then_some(outline)
+}
+
+pub(crate) fn tested(stencil: StencilState) -> StencilState {
+    StencilState {
+        write_mask: 0,
+        fail_op: StencilOp::Keep,
+        z_fail_op: StencilOp::Keep,
+        pass_op: StencilOp::Keep,
+        ..stencil
+    }
 }
 
 fn bits(point: Vec3) -> [u32; 3] {
@@ -99,14 +115,18 @@ pub(crate) fn weld(parts: &[(&Mesh, Mat4)]) -> Vec<Arc<[Vec4]>> {
     let mut groups: rustc_hash::FxHashMap<[u32; 3], usize> = rustc_hash::FxHashMap::default();
     let mut sums: Vec<Vec3> = Vec::new();
     let mut faces: Vec<(usize, Vec3)> = Vec::new();
+    let mut seeds: Vec<f32> = Vec::new();
     let members: Vec<Vec<usize>> = parts
         .iter()
-        .map(|(mesh, matrix)| {
+        .enumerate()
+        .map(|(part, (mesh, matrix))| {
             let points: Vec<Vec3> = mesh.positions.iter().map(|&point| matrix.transform_point3(point)).collect();
             let member: Vec<usize> = points
                 .iter()
-                .map(|&point| {
+                .enumerate()
+                .map(|(vertex, &point)| {
                     *groups.entry(bits(point)).or_insert_with(|| {
+                        seeds.push(jitter([part as u32, vertex as u32, 0]));
                         sums.push(Vec3::ZERO);
                         sums.len() - 1
                     })
@@ -139,15 +159,14 @@ pub(crate) fn weld(parts: &[(&Mesh, Mat4)]) -> Vec<Arc<[Vec4]>> {
     parts
         .iter()
         .zip(members)
-        .map(|((mesh, matrix), member)| {
+        .map(|((_, matrix), member)| {
             let back = Mat3::from_mat4(*matrix).transpose();
-            mesh.positions
-                .iter()
-                .zip(member)
-                .map(|(&position, group)| {
+            member
+                .into_iter()
+                .map(|group| {
                     let miter = 1.0 / closest[group].max(MITER_FLOOR);
                     let own = (back * directions[group]).normalize_or_zero() * miter;
-                    own.extend(jitter(bits(matrix.transform_point3(position))))
+                    own.extend(seeds[group])
                 })
                 .collect()
         })
@@ -160,10 +179,33 @@ type Held = (Vec<Weak<Mesh>>, Vec<Arc<[Vec4]>>);
 struct Welds {
     held: HashMap<Key, Held>,
     prune_at: usize,
+    normals: usize,
 }
 
-static WELDS: LazyLock<Mutex<Welds>> =
-    LazyLock::new(|| Mutex::new(Welds { held: HashMap::new(), prune_at: FIRST_PRUNE }));
+impl Welds {
+    fn new() -> Self {
+        Self { held: HashMap::new(), prune_at: FIRST_PRUNE, normals: 0 }
+    }
+
+    fn keep(&mut self, key: Key, meshes: Vec<Weak<Mesh>>, normals: &[Arc<[Vec4]>]) {
+        if self.held.len() >= self.prune_at {
+            self.held.retain(|_, (meshes, _)| meshes.iter().all(|mesh| mesh.strong_count() > 0));
+            self.prune_at = (self.held.len() * 2).max(FIRST_PRUNE);
+            self.normals = self.held.values().flat_map(|(_, parts)| parts).map(|normals| normals.len()).sum();
+        }
+        let added: usize = normals.iter().map(|normals| normals.len()).sum();
+        if self.normals + added > BUDGET {
+            self.held.clear();
+            self.normals = 0;
+        }
+        if let Entry::Vacant(slot) = self.held.entry(key) {
+            slot.insert((meshes, normals.to_vec()));
+            self.normals += added;
+        }
+    }
+}
+
+static WELDS: LazyLock<Mutex<Welds>> = LazyLock::new(|| Mutex::new(Welds::new()));
 
 fn welds() -> std::sync::MutexGuard<'static, Welds> {
     WELDS.lock().unwrap_or_else(PoisonError::into_inner)
@@ -173,15 +215,6 @@ fn entry(mesh: &Arc<Mesh>, matrix: &Mat4) -> (usize, [u32; 16]) {
     (Arc::as_ptr(mesh) as usize, matrix.to_cols_array().map(f32::to_bits))
 }
 
-fn keep(key: Key, meshes: Vec<Weak<Mesh>>, normals: &[Arc<[Vec4]>]) {
-    let mut welds = welds();
-    if welds.held.len() >= welds.prune_at {
-        welds.held.retain(|_, (meshes, _)| meshes.iter().all(|mesh| mesh.strong_count() > 0));
-        welds.prune_at = (welds.held.len() * 2).max(FIRST_PRUNE);
-    }
-    welds.held.entry(key).or_insert_with(|| (meshes, normals.to_vec()));
-}
-
 pub(crate) fn welded(parts: &[(Arc<Mesh>, Mat4)]) -> Vec<Arc<[Vec4]>> {
     let key: Key = parts.iter().map(|(mesh, matrix)| entry(mesh, matrix)).collect();
     if let Some((_, normals)) = welds().held.get(&key) {
@@ -189,7 +222,7 @@ pub(crate) fn welded(parts: &[(Arc<Mesh>, Mat4)]) -> Vec<Arc<[Vec4]>> {
     }
     let borrowed: Vec<(&Mesh, Mat4)> = parts.iter().map(|(mesh, matrix)| (mesh.as_ref(), *matrix)).collect();
     let normals = weld(&borrowed);
-    keep(key, parts.iter().map(|(mesh, _)| Arc::downgrade(mesh)).collect(), &normals);
+    welds().keep(key, parts.iter().map(|(mesh, _)| Arc::downgrade(mesh)).collect(), &normals);
     normals
 }
 
@@ -199,7 +232,7 @@ fn welded_one(mesh: &Arc<Mesh>) -> Arc<[Vec4]> {
         return normals[0].clone();
     }
     let normals = weld(&[(mesh.as_ref(), Mat4::IDENTITY)]);
-    keep(key.to_vec(), vec![Arc::downgrade(mesh)], &normals);
+    welds().keep(key.to_vec(), vec![Arc::downgrade(mesh)], &normals);
     normals[0].clone()
 }
 
@@ -224,13 +257,86 @@ pub(crate) fn hull(mesh: &Arc<Mesh>, matrix: &Mat4, outline: &Outline, view_proj
             face.swap(1, 2);
         }
     }
-    Mesh { normals: mesh.normals.clone(), positions, indices, ..Mesh::default() }
+    Mesh { positions, indices, ..Mesh::default() }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::geometry;
+
+    struct Posed(Arc<Mesh>);
+
+    impl crate::Assets for Posed {
+        fn model(&mut self, _: &str) -> Result<Arc<Vec<crate::ModelPart>>> {
+            let part = crate::ModelPart { mesh: self.0.clone(), ..crate::ModelPart::default() };
+            Ok(Arc::new(vec![part.clone(), part]))
+        }
+
+        fn texture(&mut self, src: &str) -> Result<Arc<crate::Texture>> {
+            Err(Error::new(format!("no texture {src}")))
+        }
+    }
+
+    fn outlined(assets: &mut Posed, object: &str) -> Arc<[Vec4]> {
+        let json = format!(
+            r#"{{"camera":{{"position":[0,0,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100}},"environment":"none","objects":[{{{object},"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],"meshOutline":{{"width":4}}}}]}}"#
+        );
+        let scene = crate::parse_scene(&json, assets).unwrap();
+        let crate::Object::Mesh { mesh, material, .. } = &scene.objects[0] else { panic!("a mesh") };
+        material.outline().unwrap().normals_of(mesh)
+    }
+
+    #[test]
+    fn a_rigidly_moved_model_part_keeps_its_welded_normals() {
+        let cube = Arc::new(geometry::primitive("box", &[1.0, 1.0, 1.0]).unwrap());
+        let mut assets = Posed(cube);
+        let frame = |assets: &mut Posed, angle: f32| {
+            let moved = format!(
+                r#""kind":"model","component":"Mesh","src":"a","nodeOverrides":{{"1":{{"rotation":[0,{angle},0],"position":[{angle},0,0]}}}}"#
+            );
+            outlined(assets, &moved)
+        };
+        let (first, second) = (frame(&mut assets, 0.3), frame(&mut assets, 0.7));
+        assert!(Arc::ptr_eq(&first, &second), "a rigid move welded again");
+    }
+
+    #[test]
+    fn variation_does_not_change_when_the_mesh_moves() {
+        let cube = geometry::primitive("box", &[1.0, 1.0, 1.0]).unwrap();
+        let turned = Mat4::from_rotation_y(0.4) * Mat4::from_translation(Vec3::X);
+        let (still, moved) = (weld(&[(&cube, Mat4::IDENTITY)]).remove(0), weld(&[(&cube, turned)]).remove(0));
+        for (a, b) in still.iter().zip(moved.iter()) {
+            assert_eq!(a.w, b.w);
+        }
+        for (a, &at) in still.iter().zip(&cube.positions) {
+            let twin = cube.positions.iter().position(|&other| other == at).unwrap();
+            assert_eq!(a.w, still[twin].w, "duplicates split");
+        }
+    }
+
+    #[test]
+    fn a_lone_primitive_is_not_welded_while_parsing() {
+        let mut assets = Posed(Arc::new(Mesh::default()));
+        let json = r#"{"camera":{"position":[0,0,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},"environment":"none","objects":[{"kind":"mesh","component":"Mesh","geometry":"box","matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],"meshOutline":{"width":4}}]}"#;
+        let scene = crate::parse_scene(json, &mut assets).unwrap();
+        let crate::Object::Mesh { material, .. } = &scene.objects[0] else { panic!("a mesh") };
+        assert!(material.outline().unwrap().normals.is_none());
+    }
+
+    #[test]
+    fn welds_of_a_live_mesh_stay_within_the_budget() {
+        let cube = Arc::new(geometry::primitive("box", &[1.0, 1.0, 1.0]).unwrap());
+        let mut welds = Welds::new();
+        let count = 4 * BUDGET / cube.positions.len();
+        for step in 0..count {
+            let at = Mat4::from_translation(Vec3::X * step as f32);
+            let normals: Arc<[Vec4]> = vec![Vec4::Y; cube.positions.len()].into();
+            welds.keep(vec![entry(&cube, &at)], vec![Arc::downgrade(&cube)], &[normals]);
+        }
+        let held: usize = welds.held.values().flat_map(|(_, parts)| parts).map(|normals| normals.len()).sum();
+        assert!(held <= BUDGET, "{held} normals held");
+    }
 
     #[test]
     fn a_cube_welds_to_eight_directions_with_a_full_width_miter() {
