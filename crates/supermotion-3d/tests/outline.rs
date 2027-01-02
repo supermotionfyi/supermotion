@@ -237,11 +237,14 @@ fn fur_keeps_the_base_material_outline_choice() -> Result<()> {
 }
 
 #[derive(Default)]
-struct Keyed(usize);
+struct Keyed(usize, Option<Arc<Vec<ModelPart>>>);
 
 impl Assets for Keyed {
     fn model(&mut self, src: &str) -> Result<Arc<Vec<ModelPart>>> {
-        Files.model(src)
+        if self.1.is_none() {
+            self.1 = Some(Files.model(src)?);
+        }
+        Ok(self.1.clone().expect("a loaded model"))
     }
 
     fn texture(&mut self, src: &str) -> Result<Arc<Texture>> {
@@ -271,6 +274,28 @@ fn a_coloured_primitive_is_only_cached_when_an_outline_is_on() -> Result<()> {
     assert_eq!(lookups(OUTLINE)?, 2);
     assert_eq!(lookups(r#""meshOutline":false"#)?, 1);
     assert_eq!(lookups(r#""material":{"outline":false}"#)?, 1);
+    Ok(())
+}
+
+#[test]
+fn a_subdivided_model_is_hashed_once_unless_the_cut_or_the_pose_needs_a_rest() -> Result<()> {
+    let lookups = |more: &str| -> Result<usize> {
+        let mut assets = Keyed::default();
+        let object = model("faces", Mat4::IDENTITY, &format!(r#""subdivide":1{more}"#));
+        parse_scene(
+            &format!(
+                r#"{{"camera":{{"position":[0,0,4],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100}},"environment":"none","objects":[{object}]}}"#
+            ),
+            &mut assets,
+        )?;
+        Ok(assets.0)
+    };
+    let plain = lookups("")?;
+    assert_eq!(plain, 6);
+    assert_eq!(lookups(r#","meshOutline":false"#)?, plain, "an outline that is off read the rest pose");
+    assert_eq!(lookups(&format!(",{OUTLINE}"))?, plain, "the rest pose of a still model was hashed again");
+    let moved = r#","nodeOverrides":{"1":{"position":[1,0,0]}}"#;
+    assert_eq!(lookups(&format!("{moved},{OUTLINE}"))?, plain, "the rest pose of a moved part was hashed again");
     Ok(())
 }
 

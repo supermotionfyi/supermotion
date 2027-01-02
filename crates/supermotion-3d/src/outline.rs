@@ -1,8 +1,8 @@
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
+use std::sync::{Arc, LazyLock, PoisonError, RwLock, Weak};
 
 use glam::{Mat3, Mat4, Vec3, Vec4};
+use rustc_hash::FxHashMap;
 
 use crate::error::{Error, Result};
 use crate::scene::{AlphaMode, Blending, Material, Mesh, StencilOp, StencilState};
@@ -112,10 +112,12 @@ fn jitter(point: [u32; 3]) -> f32 {
 }
 
 pub(crate) fn weld(parts: &[(&Mesh, Mat4)]) -> Vec<Arc<[Vec4]>> {
-    let mut groups: rustc_hash::FxHashMap<[u32; 3], usize> = rustc_hash::FxHashMap::default();
-    let mut sums: Vec<Vec3> = Vec::new();
-    let mut faces: Vec<(usize, Vec3)> = Vec::new();
-    let mut seeds: Vec<f32> = Vec::new();
+    let vertices = parts.iter().map(|(mesh, _)| mesh.positions.len()).sum();
+    let mut groups: FxHashMap<[u32; 3], usize> = FxHashMap::with_capacity_and_hasher(vertices, Default::default());
+    let mut sums: Vec<Vec3> = Vec::with_capacity(vertices);
+    let mut faces: Vec<([usize; 3], Vec3)> =
+        Vec::with_capacity(parts.iter().map(|(mesh, _)| mesh.indices.len() / 3).sum());
+    let mut seeds: Vec<f32> = Vec::with_capacity(vertices);
     let members: Vec<Vec<usize>> = parts
         .iter()
         .enumerate()
@@ -143,18 +145,19 @@ pub(crate) fn weld(parts: &[(&Mesh, Mat4)]) -> Vec<Arc<[Vec4]>> {
                     let along = corners[(turn + 1) % 3] - corners[turn];
                     let back = corners[(turn + 2) % 3] - corners[turn];
                     let angle = along.cross(back).length().atan2(along.dot(back));
-                    let group = member[index as usize];
-                    sums[group] += normal * angle;
-                    faces.push((group, normal));
+                    sums[member[index as usize]] += normal * angle;
                 }
+                faces.push((face.map(|index| member[index as usize]), normal));
             }
             member
         })
         .collect();
     let directions: Vec<Vec3> = sums.iter().map(|sum| sum.normalize_or_zero()).collect();
     let mut closest = vec![1.0f32; directions.len()];
-    for (group, normal) in faces {
-        closest[group] = closest[group].min(directions[group].dot(normal));
+    for (corners, normal) in faces {
+        for group in corners {
+            closest[group] = closest[group].min(directions[group].dot(normal));
+        }
     }
     parts
         .iter()
@@ -177,23 +180,23 @@ type Key = Vec<(usize, [u32; 16])>;
 type Held = (Vec<Weak<Mesh>>, Vec<Arc<[Vec4]>>);
 
 struct Welds {
-    held: HashMap<Key, Held>,
+    held: FxHashMap<Key, Held>,
     prune_at: usize,
     normals: usize,
 }
 
 impl Welds {
     fn new() -> Self {
-        Self { held: HashMap::new(), prune_at: FIRST_PRUNE, normals: 0 }
+        Self { held: FxHashMap::default(), prune_at: FIRST_PRUNE, normals: 0 }
     }
 
     fn keep(&mut self, key: Key, meshes: Vec<Weak<Mesh>>, normals: &[Arc<[Vec4]>]) {
-        if self.held.len() >= self.prune_at {
+        let added: usize = normals.iter().map(|normals| normals.len()).sum();
+        if self.held.len() >= self.prune_at || self.normals + added > BUDGET {
             self.held.retain(|_, (meshes, _)| meshes.iter().all(|mesh| mesh.strong_count() > 0));
             self.prune_at = (self.held.len() * 2).max(FIRST_PRUNE);
             self.normals = self.held.values().flat_map(|(_, parts)| parts).map(|normals| normals.len()).sum();
         }
-        let added: usize = normals.iter().map(|normals| normals.len()).sum();
         if self.normals + added > BUDGET {
             self.held.clear();
             self.normals = 0;
@@ -205,10 +208,14 @@ impl Welds {
     }
 }
 
-static WELDS: LazyLock<Mutex<Welds>> = LazyLock::new(|| Mutex::new(Welds::new()));
+static WELDS: LazyLock<RwLock<Welds>> = LazyLock::new(|| RwLock::new(Welds::new()));
 
-fn welds() -> std::sync::MutexGuard<'static, Welds> {
-    WELDS.lock().unwrap_or_else(PoisonError::into_inner)
+fn held_welds() -> std::sync::RwLockReadGuard<'static, Welds> {
+    WELDS.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn keep_welds() -> std::sync::RwLockWriteGuard<'static, Welds> {
+    WELDS.write().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn entry(mesh: &Arc<Mesh>, matrix: &Mat4) -> (usize, [u32; 16]) {
@@ -217,22 +224,22 @@ fn entry(mesh: &Arc<Mesh>, matrix: &Mat4) -> (usize, [u32; 16]) {
 
 pub(crate) fn welded(parts: &[(Arc<Mesh>, Mat4)]) -> Vec<Arc<[Vec4]>> {
     let key: Key = parts.iter().map(|(mesh, matrix)| entry(mesh, matrix)).collect();
-    if let Some((_, normals)) = welds().held.get(&key) {
+    if let Some((_, normals)) = held_welds().held.get(&key) {
         return normals.clone();
     }
     let borrowed: Vec<(&Mesh, Mat4)> = parts.iter().map(|(mesh, matrix)| (mesh.as_ref(), *matrix)).collect();
     let normals = weld(&borrowed);
-    welds().keep(key, parts.iter().map(|(mesh, _)| Arc::downgrade(mesh)).collect(), &normals);
+    keep_welds().keep(key, parts.iter().map(|(mesh, _)| Arc::downgrade(mesh)).collect(), &normals);
     normals
 }
 
 fn welded_one(mesh: &Arc<Mesh>) -> Arc<[Vec4]> {
     let key = [entry(mesh, &Mat4::IDENTITY)];
-    if let Some((_, normals)) = welds().held.get(key.as_slice()) {
+    if let Some((_, normals)) = held_welds().held.get(key.as_slice()) {
         return normals[0].clone();
     }
     let normals = weld(&[(mesh.as_ref(), Mat4::IDENTITY)]);
-    welds().keep(key.to_vec(), vec![Arc::downgrade(mesh)], &normals);
+    keep_welds().keep(key.to_vec(), vec![Arc::downgrade(mesh)], &normals);
     normals[0].clone()
 }
 
@@ -336,6 +343,20 @@ mod tests {
         }
         let held: usize = welds.held.values().flat_map(|(_, parts)| parts).map(|normals| normals.len()).sum();
         assert!(held <= BUDGET, "{held} normals held");
+    }
+
+    #[test]
+    fn dead_welds_leave_before_a_live_one_when_the_budget_runs_out() {
+        let cube = Arc::new(geometry::primitive("box", &[1.0, 1.0, 1.0]).unwrap());
+        let mut welds = Welds::new();
+        let live = [entry(&cube, &Mat4::IDENTITY)];
+        let normals = |len: usize| -> Arc<[Vec4]> { vec![Vec4::Y; len].into() };
+        welds.keep(live.to_vec(), vec![Arc::downgrade(&cube)], &[normals(24)]);
+        for step in 1..5 {
+            let dead = vec![(step, [0; 16])];
+            welds.keep(dead, vec![Weak::new()], &[normals(BUDGET / 4)]);
+        }
+        assert!(welds.held.contains_key(live.as_slice()), "the live weld was thrown out with the dead ones");
     }
 
     #[test]

@@ -1161,6 +1161,26 @@ fn subdivided(mesh: &Mesh, bind: Option<&Bind>, levels: u32, assets: &mut dyn As
     })
 }
 
+fn subdivided_rest(
+    rest: &[ModelPart],
+    unsubdivided: &[ModelPart],
+    posed: &[ModelPart],
+    levels: u32,
+    assets: &mut dyn Assets,
+) -> Result<Arc<Vec<ModelPart>>> {
+    let done = |(index, part): (usize, &ModelPart)| match (unsubdivided.get(index), posed.get(index)) {
+        (Some(raw), Some(posed)) if Arc::ptr_eq(&raw.mesh, &part.mesh) => {
+            Ok(ModelPart { mesh: posed.mesh.clone(), ..part.clone() })
+        }
+        _ if part.mesh.positions.is_empty() => Ok(part.clone()),
+        _ => {
+            let mesh = subdivided(&part.mesh, part.bind.as_deref(), levels, assets)?;
+            Ok(ModelPart { mesh, ..part.clone() })
+        }
+    };
+    rest.iter().enumerate().map(done).collect::<Result<Vec<_>>>().map(Arc::new)
+}
+
 fn subdivided_parts(parts: &[ModelPart], levels: u32, assets: &mut dyn Assets) -> Result<Arc<Vec<ModelPart>>> {
     check_subdivided(parts.iter().map(|part| part.mesh.triangle_count()).sum(), levels)?;
     let smooth = |part: &ModelPart| {
@@ -1611,6 +1631,7 @@ fn shapes(
             let request = ModelRequest::read(fields, matrix).map_err(fail)?;
             let request = request.with_baked(fields, assets).map_err(fail)?;
             let mut posed = request.parts(src, assets).map_err(fail)?;
+            let unsubdivided = posed.clone();
             if levels > 0 {
                 posed = subdivided_parts(&posed, levels, assets).map_err(fail)?;
             }
@@ -1628,10 +1649,16 @@ fn shapes(
             out.reserve(posed.len());
             let first = out.len();
             let inked = request.cut.is_none()
-                && (given(fields, "meshOutline").is_some() || materials.iter().any(|held| held.outline().is_some()));
+                && given(fields, "cut").is_none()
+                && (given(fields, "meshOutline").is_some_and(|value| *value != Value::Bool(false))
+                    || materials.iter().any(|held| held.outline().is_some()));
             let rest = if inked {
                 let rest = request.rest(src, assets).map_err(fail)?;
-                Some(if levels > 0 { subdivided_parts(&rest, levels, assets).map_err(fail)? } else { rest })
+                Some(if levels == 0 {
+                    rest
+                } else {
+                    subdivided_rest(&rest, &unsubdivided, &posed, levels, assets).map_err(fail)?
+                })
             } else {
                 None
             };

@@ -3,8 +3,13 @@ struct OutlineIn {
     @location(1) welded: vec4f,
 }
 
-fn outline_vertex(model: mat4x4f, normal_matrix: mat3x3f, vertex: OutlineIn) -> VertexOutPlain {
-    var out: VertexOutPlain;
+struct OutlineOut {
+    @builtin(position) clip: vec4f,
+    @location(0) @interpolate(perspective, centroid) world: vec3f,
+}
+
+fn outline_vertex(model: mat4x4f, normal_matrix: mat3x3f, vertex: OutlineIn) -> OutlineOut {
+    var out: OutlineOut;
     var world = model * vec4f(vertex.position, 1.0);
     let away = normalize_or(normal_matrix * vertex.welded.xyz, vec3f(0.0)) * length(vertex.welded.xyz);
     let clip_w = (frame.view_projection * world).w;
@@ -13,18 +18,17 @@ fn outline_vertex(model: mat4x4f, normal_matrix: mat3x3f, vertex: OutlineIn) -> 
     world = vec4f(world.xyz + away * offset, world.w);
     out.clip = frame.view_projection * world;
     out.world = world.xyz;
-    out.normal = away;
     return out;
 }
 
 @vertex
-fn vs_outline(vertex: OutlineIn) -> VertexOutPlain {
+fn vs_outline(vertex: OutlineIn) -> OutlineOut {
     let normal_matrix = mat3x3f(draw.normal[0].xyz, draw.normal[1].xyz, draw.normal[2].xyz);
     return outline_vertex(draw.model, normal_matrix, vertex);
 }
 
 @vertex
-fn vs_outline_instanced(vertex: OutlineIn, inst: InstanceIn) -> VertexOutPlain {
+fn vs_outline_instanced(vertex: OutlineIn, inst: InstanceIn) -> OutlineOut {
     let model = mat4x4f(inst.m0, inst.m1, inst.m2, inst.m3);
     return outline_vertex(model, mat3x3f(inst.n0, inst.n1, inst.n2), vertex);
 }
@@ -38,7 +42,7 @@ fn shade_outline(world: vec3f) -> vec4f {
 }
 
 @fragment
-fn fs_outline(input: VertexOutPlain) -> @location(0) vec4f {
+fn fs_outline(input: OutlineOut) -> @location(0) vec4f {
     if clipped_by_scene(input.world) {
         discard;
     }
@@ -46,6 +50,6 @@ fn fs_outline(input: VertexOutPlain) -> @location(0) vec4f {
 }
 
 @fragment
-fn fs_outline_unclipped(input: VertexOutPlain) -> @location(0) vec4f {
+fn fs_outline_unclipped(input: OutlineOut) -> @location(0) vec4f {
     return shade_outline(input.world);
 }
