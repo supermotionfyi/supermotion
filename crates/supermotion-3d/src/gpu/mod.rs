@@ -528,7 +528,7 @@ struct Cache {
     pipelines: FxHashMap<PipelineKey, wgpu::RenderPipeline>,
     reflected_pipelines: FxHashMap<PipelineKey, wgpu::RenderPipeline>,
     focus_pipelines: FxHashMap<PipelineKey, wgpu::RenderPipeline>,
-    custom_pipelines: FxHashMap<CustomPipelineKey, (wgpu::RenderPipeline, u64)>,
+    custom_pipelines: FxHashMap<CustomPipelineKey, (wgpu::RenderPipeline, u64, VertexReads)>,
     custom_order: BTreeMap<u64, CustomPipelineKey>,
     custom_clock: u64,
     custom_pipeline_compiles: usize,
@@ -3123,7 +3123,7 @@ impl GpuRenderer {
         let mut wanted: Vec<(ScenePass, PipelineKey)> = Vec::new();
         let mut custom_map: FxHashMap<CustomPipelineKey, usize> = FxHashMap::default();
         let mut custom_pipelines: Vec<wgpu::RenderPipeline> = Vec::new();
-        let mut custom_shaders: Vec<(CustomPipelineKey, &ShaderMaterial)> = Vec::new();
+        let mut custom_shaders: Vec<(CustomPipelineKey, &ShaderMaterial, VertexReads)> = Vec::new();
         let has_normal_transparent = scene_has_normal_transparent(scene);
         let has_stencil = scene_has_stencil(scene);
         let scene_clipped = !scene.clip_planes.is_empty();
@@ -3982,6 +3982,13 @@ impl GpuRenderer {
             };
             reflector_quads.push((idx, start..start + 6, mat));
         }
+        for draw in &draws {
+            if let Some((idx, offset)) = draw.custom
+                && custom_shaders[idx].2.eye
+            {
+                write_eye(&mut shader_bytes, offset, camera.position);
+            }
+        }
         let shadow =
             if scene.shadows && has_casters { shadow_set(scene, &shadow_boxes, self.shadow_stride)? } else { None };
         let (frame_bytes, frame_write_len) =
@@ -3996,7 +4003,7 @@ impl GpuRenderer {
                 if let std::collections::hash_map::Entry::Vacant(slot) =
                     custom_shadow_pipelines.entry((idx, draw.clipped))
                 {
-                    let (key, shader) = custom_shaders[idx];
+                    let (key, shader, _) = custom_shaders[idx];
                     let key = CustomPipelineKey {
                         samples: 1,
                         blending: Blending::Normal,
@@ -4036,7 +4043,7 @@ impl GpuRenderer {
                 }
                 if let Some((idx, _)) = draw.custom {
                     if custom_reflect_pipelines[idx].is_none() {
-                        let (key, shader) = custom_shaders[idx];
+                        let (key, shader, _) = custom_shaders[idx];
                         let reflected_key = CustomPipelineKey { pass: CustomPass::Reflection, ..key };
                         let pipe = cache.custom_pipeline(self, reflected_key, shader)?;
                         custom_reflect_pipelines[idx] = Some(pipe);
@@ -4176,9 +4183,9 @@ impl GpuRenderer {
                 for draw in draws.iter().filter(|draw| need_draw(draw)) {
                     if let Some((idx, _)) = draw.custom {
                         if custom_focus_pipelines[idx].is_none() {
-                            let (key, _) = custom_shaders[idx];
+                            let (key, ..) = custom_shaders[idx];
                             let key = CustomPipelineKey { pass: CustomPass::Focus, ..key };
-                            if let Some((pipe, _)) = cache.custom_pipelines.get(&key) {
+                            if let Some((pipe, ..)) = cache.custom_pipelines.get(&key) {
                                 custom_focus_pipelines[idx] = Some(pipe.clone());
                             } else {
                                 need_write = true;
@@ -4210,7 +4217,7 @@ impl GpuRenderer {
                 for draw in draws.iter().filter(|draw| need_draw(draw)) {
                     if let Some((idx, _)) = draw.custom {
                         if custom_focus_pipelines[idx].is_none() {
-                            let (key, shader) = custom_shaders[idx];
+                            let (key, shader, _) = custom_shaders[idx];
                             let key = CustomPipelineKey { pass: CustomPass::Focus, ..key };
                             custom_focus_pipelines[idx] = Some(cache.custom_pipeline(self, key, shader)?);
                         }
@@ -6206,6 +6213,15 @@ fn custom_pipeline_key(
     }
 }
 
+const SHADER_EYE_OFFSET: usize = 16 + 16 * MAX_SHADER_MAPS + 8;
+
+fn write_eye(bytes: &mut [u8], offset: u32, eye: Vec3) {
+    for (row, value) in eye.to_array().into_iter().enumerate() {
+        let at = offset as usize + SHADER_EYE_OFFSET + 16 * row;
+        bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+}
+
 fn push_custom_params(
     bytes: &mut Vec<u8>,
     shader: &ShaderMaterial,
@@ -6244,15 +6260,15 @@ fn lookup_custom_cached<'a>(
     shader: &'a ShaderMaterial,
     custom_map: &mut FxHashMap<CustomPipelineKey, usize>,
     custom_pipelines: &mut Vec<wgpu::RenderPipeline>,
-    custom_shaders: &mut Vec<(CustomPipelineKey, &'a ShaderMaterial)>,
+    custom_shaders: &mut Vec<(CustomPipelineKey, &'a ShaderMaterial, VertexReads)>,
 ) -> Option<usize> {
     if let Some(&idx) = custom_map.get(&key) {
         return Some(idx);
     }
-    let pipe = cache.get_custom_pipeline(&key)?;
+    let (pipe, reads) = cache.get_custom_pipeline(&key)?;
     let idx = custom_pipelines.len();
     custom_pipelines.push(pipe);
-    custom_shaders.push((key, shader));
+    custom_shaders.push((key, shader, reads));
     custom_map.insert(key, idx);
     Some(idx)
 }
@@ -6264,15 +6280,16 @@ fn resolve_custom_pipeline<'a>(
     shader: &'a ShaderMaterial,
     custom_map: &mut FxHashMap<CustomPipelineKey, usize>,
     custom_pipelines: &mut Vec<wgpu::RenderPipeline>,
-    custom_shaders: &mut Vec<(CustomPipelineKey, &'a ShaderMaterial)>,
+    custom_shaders: &mut Vec<(CustomPipelineKey, &'a ShaderMaterial, VertexReads)>,
 ) -> Result<usize> {
     if let Some(&idx) = custom_map.get(&key) {
         return Ok(idx);
     }
     let pipe = cache.custom_pipeline(renderer, key, shader)?;
+    let reads = cache.custom_pipelines[&key].2;
     let idx = custom_pipelines.len();
     custom_pipelines.push(pipe);
-    custom_shaders.push((key, shader));
+    custom_shaders.push((key, shader, reads));
     custom_map.insert(key, idx);
     Ok(idx)
 }
@@ -6753,7 +6770,60 @@ fn nsh_fs_focus(input: nsh_VertexOut, @builtin(front_facing) front_facing: bool)
     out
 }
 
-fn compose_custom_wgsl(shader: &ShaderMaterial) -> String {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct VertexReads {
+    eye: bool,
+    model: bool,
+}
+
+impl VertexReads {
+    const ALL: Self = Self { eye: true, model: true };
+}
+
+fn vertex_reads(shader: &ShaderMaterial) -> VertexReads {
+    if shader.surface || shader.point_attrs.is_some() || shader.vertex_wgsl.is_none() {
+        return VertexReads::default();
+    }
+    wgpu::naga::front::wgsl::parse_str(&compose_custom_wgsl(shader, VertexReads::ALL))
+        .ok()
+        .and_then(|module| vertex_input_reads(&module))
+        .unwrap_or(VertexReads::ALL)
+}
+
+fn vertex_input_reads(module: &wgpu::naga::Module) -> Option<VertexReads> {
+    use wgpu::naga::{Expression, TypeInner, front::Typifier, proc::ResolveContext, proc::TypeResolution};
+    let (input, declared) = module.types.iter().find(|(_, ty)| ty.name.as_deref() == Some("VertexInput"))?;
+    let TypeInner::Struct { members, .. } = &declared.inner else {
+        return None;
+    };
+    let mut reads = VertexReads::default();
+    for (_, function) in module.functions.iter() {
+        let context = ResolveContext::with_locals(module, &function.local_variables, &function.arguments);
+        let mut types = Typifier::new();
+        for (handle, expression) in function.expressions.iter() {
+            types.grow(handle, &function.expressions, &context).ok()?;
+            let Expression::AccessIndex { base, index } = *expression else {
+                continue;
+            };
+            let of = match types[base] {
+                TypeResolution::Handle(ty) => match module.types[ty].inner {
+                    TypeInner::Pointer { base, .. } => base,
+                    _ => ty,
+                },
+                TypeResolution::Value(TypeInner::Pointer { base, .. }) => base,
+                TypeResolution::Value(_) => continue,
+            };
+            if of == input {
+                let member = members.get(index as usize)?.name.as_deref();
+                reads.eye |= member == Some("eye");
+                reads.model |= member == Some("model");
+            }
+        }
+    }
+    Some(reads)
+}
+
+fn compose_custom_wgsl(shader: &ShaderMaterial, reads: VertexReads) -> String {
     if shader.surface {
         return compose_surface_wgsl(shader);
     }
@@ -6903,14 +6973,27 @@ fn nsh_edge_distance(weight: f32) -> f32 {
 "#,
     );
     if let Some(vertex_wgsl) = &shader.vertex_wgsl {
+        let (eye_member, eye) = if reads.eye {
+            (
+                "    eye: vec3f,\n",
+                ", vec3f(params.nsh_map_repeat[0].z, params.nsh_map_repeat[1].z, params.nsh_map_repeat[2].z)",
+            )
+        } else {
+            ("", "")
+        };
+        let (model_member, draw_model, instance_model) = if reads.model {
+            ("    model: mat4x4f,\n", ", nsh_draw.model", ", mat4x4f(inst.m0, inst.m1, inst.m2, inst.m3)")
+        } else {
+            ("", "", "")
+        };
         out.push_str(
-            r#"struct VertexInput {
+            &r#"struct VertexInput {
     position: vec3f,
     normal: vec3f,
     uv: vec2f,
     color: vec4f,
     time: f32,
-}
+$MEMBERS}
 
 struct VertexOutput {
     position: vec3f,
@@ -6928,15 +7011,16 @@ struct nsh_ShadowOut {
 
 @group(0) @binding(0) var<uniform> nsh_layer: nsh_Layer;
 
-"#,
+"#
+            .replace("$MEMBERS", &[eye_member, model_member].concat()),
         );
         out.push_str(vertex_wgsl);
         out.push_str(
-            r#"
+            &r#"
 
 @vertex
 fn nsh_vs_shadow(vertex: nsh_VertexIn) -> nsh_ShadowOut {
-    let nsh_vi = VertexInput(vertex.position, vertex.normal, vertex.uv, vertex.color, params.clock.x);
+    let nsh_vi = VertexInput(vertex.position, vertex.normal, vertex.uv, vertex.color, params.clock.x$DRAW);
     let world = nsh_draw.model * vec4f(displace_vertex(nsh_vi).position, 1.0);
     return nsh_ShadowOut(nsh_layer.view_projection * world, world.xyz);
 }
@@ -6944,7 +7028,7 @@ fn nsh_vs_shadow(vertex: nsh_VertexIn) -> nsh_ShadowOut {
 @vertex
 fn nsh_vs_shadow_instanced(vertex: nsh_VertexIn, inst: nsh_InstanceIn) -> nsh_ShadowOut {
     let color = vertex.color * inst.color;
-    let nsh_vi = VertexInput(vertex.position, vertex.normal, vertex.uv, color, params.clock.x);
+    let nsh_vi = VertexInput(vertex.position, vertex.normal, vertex.uv, color, params.clock.x$INSTANCE);
     let model = mat4x4f(inst.m0, inst.m1, inst.m2, inst.m3);
     let world = model * vec4f(displace_vertex(nsh_vi).position, 1.0);
     return nsh_ShadowOut(nsh_layer.view_projection * world, world.xyz);
@@ -6953,7 +7037,7 @@ fn nsh_vs_shadow_instanced(vertex: nsh_VertexIn, inst: nsh_InstanceIn) -> nsh_Sh
 @vertex
 fn nsh_vs_main(vertex: nsh_VertexIn) -> nsh_VertexOut {
     var out: nsh_VertexOut;
-    let nsh_vi = VertexInput(vertex.position, vertex.normal, vertex.uv, vertex.color, params.clock.x);
+    let nsh_vi = VertexInput(vertex.position, vertex.normal, vertex.uv, vertex.color, params.clock.x$DRAW);
     let nsh_vo = displace_vertex(nsh_vi);
     let world = nsh_draw.model * vec4f(nsh_vo.position, 1.0);
     let normal_matrix = mat3x3f(nsh_draw.normal[0].xyz, nsh_draw.normal[1].xyz, nsh_draw.normal[2].xyz);
@@ -6970,7 +7054,7 @@ fn nsh_vs_main(vertex: nsh_VertexIn) -> nsh_VertexOut {
 fn nsh_vs_instanced(vertex: nsh_VertexIn, inst: nsh_InstanceIn) -> nsh_VertexOut {
     var out: nsh_VertexOut;
     let nsh_color = vertex.color * inst.color;
-    let nsh_vi = VertexInput(vertex.position, vertex.normal, vertex.uv, nsh_color, params.clock.x);
+    let nsh_vi = VertexInput(vertex.position, vertex.normal, vertex.uv, nsh_color, params.clock.x$INSTANCE);
     let nsh_vo = displace_vertex(nsh_vi);
     let model = mat4x4f(inst.m0, inst.m1, inst.m2, inst.m3);
     let world = model * vec4f(nsh_vo.position, 1.0);
@@ -6984,7 +7068,9 @@ fn nsh_vs_instanced(vertex: nsh_VertexIn, inst: nsh_InstanceIn) -> nsh_VertexOut
     return out;
 }
 
-"#,
+"#
+            .replace("$DRAW", &[eye, draw_model].concat())
+            .replace("$INSTANCE", &[eye, instance_model].concat()),
         );
     } else {
         out.push_str(
@@ -9016,8 +9102,8 @@ impl Cache {
         }
     }
 
-    fn get_custom_pipeline(&self, key: &CustomPipelineKey) -> Option<wgpu::RenderPipeline> {
-        self.custom_pipelines.get(key).map(|(pipe, _)| pipe.clone())
+    fn get_custom_pipeline(&self, key: &CustomPipelineKey) -> Option<(wgpu::RenderPipeline, VertexReads)> {
+        self.custom_pipelines.get(key).map(|(pipe, _, reads)| (pipe.clone(), *reads))
     }
 
     fn custom_pipeline(
@@ -9026,7 +9112,7 @@ impl Cache {
         key: CustomPipelineKey,
         shader: &ShaderMaterial,
     ) -> Result<wgpu::RenderPipeline> {
-        if let Some((_, used)) = self.custom_pipelines.get_mut(&key) {
+        if let Some((_, used, _)) = self.custom_pipelines.get_mut(&key) {
             self.custom_clock += 1;
             let old = *used;
             *used = self.custom_clock;
@@ -9034,7 +9120,8 @@ impl Cache {
             self.custom_order.insert(self.custom_clock, key);
             return Ok(self.custom_pipelines[&key].0.clone());
         }
-        let wgsl = compose_custom_wgsl(shader);
+        let reads = vertex_reads(shader);
+        let wgsl = compose_custom_wgsl(shader, reads);
         let pipe = renderer.with_compile_stack(|| renderer.compile_custom_pipeline(&wgsl, key))?;
         renderer.unsaved_pipelines.store(true, Ordering::Relaxed);
         self.custom_pipeline_compiles += 1;
@@ -9046,7 +9133,7 @@ impl Cache {
         }
         self.custom_clock += 1;
         self.custom_order.insert(self.custom_clock, key);
-        self.custom_pipelines.insert(key, (pipe.clone(), self.custom_clock));
+        self.custom_pipelines.insert(key, (pipe.clone(), self.custom_clock, reads));
         Ok(pipe)
     }
 }
@@ -13317,6 +13404,49 @@ mod tests {
         let at = info.offset as usize + 12;
         let bits = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"));
         assert_eq!([0, 1, 2, 3, 4].map(|slot| (bits >> (slot * 5)) & 31), [1, 2, 4, 8, 16]);
+    }
+
+    fn displacing(vertex: &str, fragment: &str) -> crate::ShaderMaterial {
+        let mut shader = crate::ShaderMaterial::new(fragment);
+        shader.uniform_layout = vec![("eye".to_owned(), crate::ShaderUniformKind::Vec3)];
+        shader.vertex_wgsl = Some(vertex.into());
+        shader
+    }
+
+    #[test]
+    fn vertex_wgsl_that_reads_neither_eye_nor_model_composes_without_them() {
+        let shader = displacing(
+            "fn displace_vertex(input: VertexInput) -> VertexOutput {
+                let model = nsh_draw.model;
+                return VertexOutput(input.position + params.u.eye + model[3].xyz, input.normal);
+            }",
+            "fn shade_custom(input: CustomInput) -> vec4f { return vec4f(input.eye, 1.0); }",
+        );
+        let reads = super::vertex_reads(&shader);
+        assert_eq!(reads, super::VertexReads::default());
+        let wgsl = super::compose_custom_wgsl(&shader, reads);
+        assert!(wgsl.contains("    time: f32,\n}\n\nstruct VertexOutput"), "VertexInput grew a field");
+        assert_eq!(wgsl.matches("params.clock.x);").count(), 4, "a vertex entry passes more to VertexInput");
+    }
+
+    #[test]
+    fn vertex_wgsl_reads_are_found_in_helpers_and_through_pointers() {
+        let shade = "fn shade_custom(input: CustomInput) -> vec4f { return vec4f(1.0); }";
+        let helper = format!("fn seen(v: VertexInput) -> vec3f {{ return v . eye; }} {shade}");
+        let through_helper = displacing(
+            "fn displace_vertex(input: VertexInput) -> VertexOutput { return VertexOutput(seen(input), input.normal); }",
+            &helper,
+        );
+        assert_eq!(super::vertex_reads(&through_helper), super::VertexReads { eye: true, model: false });
+        let through_pointer = displacing(
+            "fn displace_vertex(input: VertexInput) -> VertexOutput {
+                var copy = input;
+                let pointer = &copy;
+                return VertexOutput((*pointer).model[3].xyz, input.normal);
+            }",
+            shade,
+        );
+        assert_eq!(super::vertex_reads(&through_pointer), super::VertexReads { eye: false, model: true });
     }
 
     #[test]

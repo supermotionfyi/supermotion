@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- `supermotion-3d`: `vertexWgsl` reads the scene camera as `input.eye` (world space, the same in every pass) and the model matrix as `input.model` (per copy for instances). A moving camera redraws the shadows of casters that read `eye`. Shaders that read neither compile to the same WGSL as before.
+
 ## [0.2.6] - 2027-01-02
 
 - `supermotion`: the launch ping also holds the subcommand (no arguments), the coding agent that ran it, the FFmpeg major version, and whether it is the first ping ever, the first today or a later one. The date of the last ping is kept in `telemetry-seen` in the config folder. It still has no id.

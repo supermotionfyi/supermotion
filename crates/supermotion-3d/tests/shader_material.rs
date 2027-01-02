@@ -899,3 +899,166 @@ fn render_order_outranks_distance_between_custom_shaders() -> Result<()> {
     }
     Ok(())
 }
+
+fn displaced_by(offset: &str, transparent: bool) -> Material {
+    let mut shader =
+        ShaderMaterial::new("fn shade_custom(input: CustomInput) -> vec4f { return vec4f(0.1, 0.9, 0.2, 1.0); }");
+    shader.transparent = transparent;
+    shader.vertex_wgsl = Some(Arc::from(format!(
+        "fn displace_vertex(input: VertexInput) -> VertexOutput {{ return VertexOutput(input.position + {offset}, input.normal); }}"
+    )));
+    mat_with(shader)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Caster {
+    Mesh,
+    Instanced,
+    Transparent,
+    Contact,
+    Reflected,
+}
+
+const CASTERS: [Caster; 5] = [Caster::Mesh, Caster::Instanced, Caster::Transparent, Caster::Contact, Caster::Reflected];
+
+fn caster_scene(caster: Caster, offset: &str, parent: f32, places: &[f32]) -> Result<Scene> {
+    let mut scene = lit_floor_under_a_box(Material::default())?;
+    scene.camera.position = Vec3::new(0.5, 4.0, 4.0);
+    scene.lights[0].shadow_bounds = Some(5.0);
+    let material = displaced_by(offset, matches!(caster, Caster::Transparent));
+    let mesh = Arc::new(primitive("box", &[0.5, 0.5, 0.5])?);
+    let at = |x: f32| Mat4::from_translation(Vec3::new(x, 1.0, 0.0));
+    scene.objects.pop();
+    if matches!(caster, Caster::Instanced) {
+        scene.objects.push(Object::InstancedMesh {
+            mesh,
+            matrix: at(parent),
+            material,
+            instances: places
+                .iter()
+                .map(|&x| Instance {
+                    attrs: Vec4::ZERO,
+                    matrix: Mat4::from_translation(Vec3::new(x, 0.0, 0.0)),
+                    color: Vec4::ONE,
+                })
+                .collect(),
+        });
+    } else {
+        for &x in places {
+            scene.objects.push(Object::Mesh { mesh: mesh.clone(), matrix: at(parent + x), material: material.clone() });
+        }
+    }
+    if matches!(caster, Caster::Contact) {
+        scene.shadows = false;
+        scene.objects.push(Object::ContactShadows {
+            matrix: Mat4::from_translation(Vec3::new(0.0, 0.01, 0.0)),
+            width: 6.0,
+            depth: 6.0,
+            height: 3.0,
+            blur: 1.0,
+            opacity: 0.9,
+            color: Vec3::ZERO,
+        });
+    }
+    if matches!(caster, Caster::Reflected) {
+        scene.objects.push(Object::Reflector {
+            width: 6.0,
+            depth: 6.0,
+            matrix: Mat4::from_translation(Vec3::new(0.0, 0.02, 0.0)),
+            color: Vec3::ONE,
+            reflectivity: 0.5,
+            fresnel: 0.0,
+            roughness: 0.0,
+        });
+    }
+    Ok(scene)
+}
+
+fn drawn(renderer: &GpuRenderer, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene) -> Result<Image> {
+    renderer.encode_and_submit(scene, 96, 96)?.read(device, queue)
+}
+
+fn far_apart(a: &Image, b: &Image) -> usize {
+    a.rgba.chunks(4).zip(b.rgba.chunks(4)).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 8)).count()
+}
+
+#[test]
+fn vertex_wgsl_reads_the_scene_camera_in_every_pass() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let renderer = GpuRenderer::new(&device, &queue)?;
+    for caster in CASTERS {
+        let read = caster_scene(caster, "vec3f(input.eye.y, input.eye.x, input.eye.z) * 0.25", 0.0, &[0.0])?;
+        let told = caster_scene(caster, "vec3f(1.0, 0.125, 1.0)", 0.0, &[0.0])?;
+        let still = caster_scene(caster, "vec3f(0.0)", 0.0, &[0.0])?;
+        let read = drawn(&renderer, &device, &queue, &read)?;
+        assert!(read.rgba == drawn(&renderer, &device, &queue, &told)?.rgba, "{caster:?}: input.eye is the camera");
+        assert!(far_apart(&read, &drawn(&renderer, &device, &queue, &still)?) > 100, "{caster:?}: the box moved");
+    }
+    Ok(())
+}
+
+#[test]
+fn vertex_wgsl_reads_the_model_matrix_of_each_draw() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let renderer = GpuRenderer::new(&device, &queue)?;
+    for caster in CASTERS {
+        let offset = "vec3f(input.model[3].x * 0.5, 0.0, 0.0)";
+        let read = caster_scene(caster, offset, 0.25, &[-1.25, 0.75])?;
+        let told = caster_scene(caster, "vec3f(0.0)", 0.0, &[-1.5, 1.5])?;
+        let still = caster_scene(caster, "vec3f(0.0)", 0.25, &[-1.25, 0.75])?;
+        let read = drawn(&renderer, &device, &queue, &read)?;
+        let off = far_apart(&read, &drawn(&renderer, &device, &queue, &told)?);
+        assert!(off < 20, "{caster:?}: input.model places each copy, {off} pixels differ");
+        assert!(far_apart(&read, &drawn(&renderer, &device, &queue, &still)?) > 100, "{caster:?}: the boxes moved");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_camera_move_redraws_the_shadow_of_a_caster_that_reads_the_eye() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    for caster in [Caster::Mesh, Caster::Instanced, Caster::Contact] {
+        let built = caster_scene(caster, "vec3f(input.eye.x * 0.4, 0.0, 0.0)", 0.0, &[0.0])?;
+        let seen_from = |x: f32| {
+            let mut scene = built.clone();
+            scene.camera.position = Vec3::new(x, 4.0, 4.0);
+            scene
+        };
+        let reused = GpuRenderer::new(&device, &queue)?;
+        let first = drawn(&reused, &device, &queue, &seen_from(-3.0))?;
+        let compiled = reused.custom_pipeline_stats();
+        let moved = drawn(&reused, &device, &queue, &seen_from(3.0))?;
+        assert_eq!(reused.custom_pipeline_stats(), compiled, "{caster:?}: a camera move compiles nothing");
+        let fresh = drawn(&GpuRenderer::new(&device, &queue)?, &device, &queue, &seen_from(3.0))?;
+        assert!(moved.rgba == fresh.rgba, "{caster:?}: the second frame keeps a stale shadow");
+        assert!(first.rgba != moved.rgba, "{caster:?}: the camera move shows");
+    }
+    Ok(())
+}
+
+#[test]
+fn vertex_eye_and_model_are_deterministic_across_threads() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let renderer = GpuRenderer::new(&device, &queue)?;
+    let offset = "vec3f(input.model[3].x * 0.5, input.eye.y * 0.1, 0.0)";
+    for caster in CASTERS {
+        let scene = caster_scene(caster, offset, 0.25, &[-1.25, 0.75])?;
+        let one = drawn(&renderer, &device, &queue, &scene)?;
+        std::thread::scope(|scope| {
+            let lanes: Vec<_> = (0..4).map(|_| scope.spawn(|| drawn(&renderer, &device, &queue, &scene))).collect();
+            for lane in lanes {
+                let image = lane.join().expect("thread").expect("the frame draws");
+                assert!(image.rgba == one.rgba, "{caster:?}: 1T == 4T");
+            }
+        });
+    }
+    Ok(())
+}
