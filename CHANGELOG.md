@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- `supermotion`, `supermotion-3d`: `outline={{ width, color, maxWidth, variation }}` on a material or on `<Mesh>` inks the silhouette, `width` in composition pixels, with normals welded across a model's parts; `outline: false` opts a part out. Both renderers draw it and path mode refuses it. Scenes without it draw as before. **Rust API:** new `Outline`, `Material::outline`, `Material::set_outline` and `GpuRenderer::outline_pipeline_stats`.
 - `supermotion-3d`: `vertexWgsl` reads the scene camera as `input.eye` (world space, the same in every pass) and the model matrix as `input.model` (per copy for instances). A moving camera redraws the shadows of casters that read `eye`. Shaders that read neither compile to the same WGSL as before.
 
 ## [0.2.6] - 2027-01-02

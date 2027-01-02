@@ -9,6 +9,7 @@ use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 use crate::icc::to_srgb;
 use crate::lut::Lut3D;
+use crate::outline::Outline;
 use crate::surface_maps::{SurfaceMap, SurfaceMaps};
 use crate::volume::Volume;
 
@@ -1644,6 +1645,15 @@ pub(crate) struct MaterialExtras {
     pub(crate) data: Option<Box<crate::data::DataShade>>,
     pub(crate) light_mask: u128,
     pub(crate) soft: f32,
+    pub(crate) outline: OutlineSlot,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) enum OutlineSlot {
+    #[default]
+    Unset,
+    Off,
+    On(Outline),
 }
 
 impl MaterialExtras {
@@ -1664,6 +1674,7 @@ impl MaterialExtras {
             && self.data.is_none()
             && self.light_mask == u128::MAX
             && self.soft == 0.0
+            && matches!(self.outline, OutlineSlot::Unset)
     }
 }
 
@@ -1686,6 +1697,7 @@ impl Default for MaterialExtras {
             data: None,
             light_mask: u128::MAX,
             soft: 0.0,
+            outline: OutlineSlot::Unset,
         }
     }
 }
@@ -1882,6 +1894,36 @@ impl Material {
         }
         self.extras_mut().light_mask = light_mask;
         self.compact_extras();
+    }
+
+    pub fn outline(&self) -> Option<&Outline> {
+        match &self.extras.as_deref()?.outline {
+            OutlineSlot::On(outline) => Some(outline),
+            OutlineSlot::Unset | OutlineSlot::Off => None,
+        }
+    }
+
+    pub fn set_outline(&mut self, outline: Option<Outline>) {
+        self.set_outline_slot(outline.map_or(OutlineSlot::Unset, OutlineSlot::On));
+    }
+
+    pub(crate) fn set_outline_slot(&mut self, slot: OutlineSlot) {
+        if matches!(slot, OutlineSlot::Unset) && self.extras.is_none() {
+            return;
+        }
+        self.extras_mut().outline = slot;
+        self.compact_extras();
+    }
+
+    pub(crate) fn outline_unset(&self) -> bool {
+        self.extras.as_deref().is_none_or(|extras| matches!(extras.outline, OutlineSlot::Unset))
+    }
+
+    pub(crate) fn outline_mut(&mut self) -> Option<&mut Outline> {
+        match &mut self.extras.as_deref_mut()?.outline {
+            OutlineSlot::On(outline) => Some(outline),
+            OutlineSlot::Unset | OutlineSlot::Off => None,
+        }
     }
 
     pub fn soft(&self) -> f32 {
@@ -2193,6 +2235,12 @@ impl Material {
                 if present {
                     return Err(Error::new(format!("Material: soft cannot be combined with {name}")));
                 }
+            }
+        }
+        if let Some(outline) = self.outline() {
+            outline.check()?;
+            if let Some(name) = crate::outline::conflict(self) {
+                return Err(Error::new(format!("Material: outline cannot be combined with {name}")));
             }
         }
         if self.clip_planes().len() > MAX_CLIP_PLANES {

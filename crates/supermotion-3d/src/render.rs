@@ -12,6 +12,7 @@ use crate::env_map::EnvMap;
 use crate::equirect;
 use crate::error::{Error, Result};
 use crate::lens::Bent;
+use crate::outline;
 use crate::parallel;
 use crate::path::{self, Lens, Tracer};
 use crate::raster::{
@@ -367,6 +368,10 @@ fn render_radiance(
         if let Some(material) = materials.get(surfaces.len()).filter(|_| !wanted.is_empty()) {
             let loose_normals = !matches!(object, Object::Mesh { .. } | Object::InstancedMesh { .. });
             surfaces.push(Some(SideSurface::new(material, object_id(scene, index), index, loose_normals)));
+        }
+        if ink(object, &projection, &view_projection, layout_height, &mut materials, &mut world)? && !wanted.is_empty()
+        {
+            surfaces.push(None);
         }
     }
     if !(scene.exposure.is_finite() && scene.exposure > 0.0) {
@@ -776,6 +781,50 @@ pub(crate) fn check_material(object: &Object) -> Result<()> {
         Object::Volume(volume) => volume.check(),
         Object::Points { .. } | Object::Sprite { .. } => Ok(()),
     }
+}
+
+fn ink(
+    object: &Object,
+    projection: &Mat4,
+    view_projection: &Mat4,
+    layout_height: f32,
+    materials: &mut Vec<Material>,
+    world: &mut World,
+) -> Result<bool> {
+    let (mesh, matrix, material, instances) = match object {
+        Object::Mesh { mesh, matrix, material } => (mesh, matrix, material, None),
+        Object::InstancedMesh { mesh, matrix, material, instances } => (mesh, matrix, material, Some(instances)),
+        _ => return Ok(false),
+    };
+    let Some(outline) = outline::drawn(material, mesh).filter(|_| instances.is_none_or(|list| !list.is_empty())) else {
+        return Ok(false);
+    };
+    let mut flat = Material {
+        color: outline.color.extend(1.0),
+        unlit: true,
+        cast_shadow: false,
+        receive_shadow: false,
+        clip_plane: materials.last().and_then(|held| held.clip_plane),
+        ..Material::default()
+    };
+    flat.set_clip_planes(material.clip_planes().to_vec());
+    let index = materials.len() as u32;
+    materials.push(flat);
+    let scale = outline.pixel_scale(projection, layout_height);
+    let mut shell = |matrix: Mat4| {
+        let hull = outline::hull(mesh, &matrix, outline, view_projection, scale);
+        world.add_mesh(&hull, &Mat4::IDENTITY, false, Vec4::ONE, index, false)
+    };
+    match instances {
+        None => shell(*matrix)?,
+        Some(instances) => {
+            let fades = material.alpha_mode == AlphaMode::Auto;
+            for instance in instances.iter().filter(|instance| !(fades && instance.color.w < 1.0)) {
+                shell(*matrix * instance.matrix)?;
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn ingest(

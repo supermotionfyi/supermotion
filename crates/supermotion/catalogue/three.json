@@ -963,6 +963,15 @@
     "example": "material={{ matcap: \"assets/ball.png\" }}"
   },
   {
+    "name": "material.outline",
+    "kind": "setting",
+    "one_line": "Ink line round the silhouette of one material, width in composition pixels.",
+    "plain": ["ink one part of a model", "no line on this part", "coloured edge on one surface", "no line around one part"],
+    "technical": ["inverted hull", "per-material outline"],
+    "related": ["Mesh.outline", "material.toonSteps"],
+    "example": "material={{ color: \"#c96f4a\", outline: { width: 2 } }}"
+  },
+  {
     "name": "surfaceMaterial",
     "kind": "function",
     "one_line": "Change a lit surface with a little shader code.",
@@ -4741,6 +4750,15 @@
     "technical": ["shell texturing", "fur shells"],
     "related": ["Mesh", "Water3D"],
     "example": "<Mesh geometry=\"sphere\" fur={{ length: 0.15, density: 64 }} />"
+  },
+  {
+    "name": "Mesh.outline",
+    "kind": "setting",
+    "one_line": "Ink line round a 3D shape or model, width in composition pixels.",
+    "plain": ["outline a 3d model", "cartoon line around an object", "black edge round shapes", "comic book 3d look"],
+    "technical": ["inverted hull", "silhouette outline"],
+    "related": ["Mesh", "material.outline"],
+    "example": "<Mesh geometry=\"sphere\" outline={{ width: 3, color: \"#2d1f2e\" }} />"
   },
   {
     "name": "proceduralTexture",

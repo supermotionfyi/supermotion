@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, PoisonError, RwLock, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
 };
@@ -24,6 +24,7 @@ use crate::equirect;
 use crate::error::{Error, Result};
 use crate::lens::Bent;
 use crate::lut::Lut3D;
+use crate::outline;
 use crate::raster::{WVertex, ordered_bits};
 use crate::rays::Beam;
 use crate::refraction::{Refraction, attenuation_ratio};
@@ -327,6 +328,8 @@ pub struct GpuRenderer {
     shadow_clip_instanced_pipeline: wgpu::RenderPipeline,
     shadow_stride: u64,
     scene_module: wgpu::ShaderModule,
+    outline_module: OnceLock<wgpu::ShaderModule>,
+    outline_pipelines: AtomicUsize,
     scene_layout: wgpu::PipelineLayout,
     shader_params_layout: wgpu::BindGroupLayout,
     custom_pipeline_layout: wgpu::PipelineLayout,
@@ -402,6 +405,10 @@ enum PipelineKind {
     CustomTransparent,
     CustomAdditive,
     CustomMultiply,
+    Outline,
+    OutlineMirrored,
+    OutlineInstanced,
+    OutlineInstancedMirrored,
 }
 
 impl PipelineKind {
@@ -518,6 +525,8 @@ type HeldGobos = [Option<Weak<Texture>>; SurfaceMap::COUNT];
 struct Cache {
     meshes: FxHashMap<(usize, Shape), (Weak<Mesh>, Arc<Geometry>)>,
     bounds: FxHashMap<usize, (Weak<Mesh>, Option<[Vec3; 2]>)>,
+    welds: FxHashMap<usize, HeldWeld>,
+    prune_welds_at: usize,
     textures: FxHashMap<(usize, bool), (Weak<Texture>, wgpu::TextureView)>,
     surfaces: FxHashMap<SurfaceKey, (HeldTextures, GpuSurface)>,
     gobos: FxHashMap<GoboKey, (HeldGobos, GpuSurface)>,
@@ -746,6 +755,26 @@ enum DrawMesh {
     Static(Arc<Geometry>),
     Instanced { geometry: Arc<Geometry>, instances: std::ops::Range<u32> },
     World,
+    Hull { geometry: Arc<Geometry>, normals: wgpu::Buffer, instances: Option<std::ops::Range<u32>> },
+}
+
+type HeldWeld = (Weak<Mesh>, Arc<[Vec4]>, wgpu::Buffer);
+
+struct HullSource<'a> {
+    draw: usize,
+    mesh: &'a Arc<Mesh>,
+    matrix: &'a Mat4,
+    material: &'a Material,
+}
+
+struct HullFrame {
+    projection: Mat4,
+    view_projection: Mat4,
+    layout_height: f32,
+    samples: u32,
+    scene_clipped: bool,
+    depth_format: wgpu::TextureFormat,
+    alignment: u64,
 }
 
 #[derive(Clone)]
@@ -792,6 +821,7 @@ impl PreparedDraw {
     fn instances(&self) -> std::ops::Range<u32> {
         match &self.mesh {
             DrawMesh::Instanced { instances, .. } => instances.clone(),
+            DrawMesh::Hull { instances, .. } => instances.clone().unwrap_or(0..1),
             DrawMesh::Static(_) | DrawMesh::World => 0..1,
         }
     }
@@ -1688,6 +1718,8 @@ impl GpuRenderer {
             shadow_clip_pipeline,
             shadow_clip_instanced_pipeline,
             scene_module,
+            outline_module: OnceLock::new(),
+            outline_pipelines: AtomicUsize::new(0),
             scene_layout,
             shader_params_layout,
             custom_pipeline_layout,
@@ -2246,6 +2278,10 @@ impl GpuRenderer {
         if pool.len() < MAX_POOLED_READBACKS {
             pool.push((buffer, size));
         }
+    }
+
+    pub fn outline_pipeline_stats(&self) -> (bool, usize) {
+        (self.outline_module.get().is_some(), self.outline_pipelines.load(Ordering::Relaxed))
     }
 
     pub fn custom_pipeline_stats(&self) -> (usize, usize) {
@@ -3116,6 +3152,7 @@ impl GpuRenderer {
         let mut shadow_boxes: Vec<BoundBox> = Vec::new();
         let mut has_casters = false;
         let mut draws: Vec<PreparedDraw> = Vec::with_capacity(scene.objects.len());
+        let mut hulls: Vec<HullSource<'_>> = Vec::new();
         let mut draw_bytes: Vec<u8> = Vec::with_capacity(scene.objects.len() * alignment as usize);
         let mut shader_bytes: Vec<u8> = Vec::new();
         let mut instance_floats: Vec<f32> = Vec::new();
@@ -3246,6 +3283,9 @@ impl GpuRenderer {
                             camera_dist_sq,
                             world_bounds,
                         });
+                        if material.outline().is_some() {
+                            hulls.push(HullSource { draw: draws.len() - 1, mesh, matrix, material });
+                        }
                     }
                     Object::InstancedMesh { mesh, matrix, material, instances } => {
                         check_mesh_object(matrix, material)?;
@@ -3375,6 +3415,7 @@ impl GpuRenderer {
                             }
                             (None, None)
                         };
+                        let first = draws.len();
                         push_instanced_draws(
                             geometry,
                             matrix,
@@ -3396,6 +3437,10 @@ impl GpuRenderer {
                             &mut draw_bytes,
                             &mut draws,
                         )?;
+                        if material.outline().is_some() {
+                            let hull = |draw| HullSource { draw, mesh, matrix, material };
+                            hulls.extend((first..draws.len()).map(hull));
+                        }
                     }
                     Object::Line { .. } | Object::LineSegments { .. } => {}
                     Object::Points {
@@ -3442,6 +3487,7 @@ impl GpuRenderer {
         }
         if !cache_hit_all {
             draws.clear();
+            hulls.clear();
             draw_bytes.clear();
             shader_bytes.clear();
             custom_map.clear();
@@ -3547,6 +3593,9 @@ impl GpuRenderer {
                             camera_dist_sq,
                             world_bounds,
                         });
+                        if material.outline().is_some() {
+                            hulls.push(HullSource { draw: draws.len() - 1, mesh, matrix, material });
+                        }
                     }
                     Object::InstancedMesh { mesh, matrix, material, instances } => {
                         check_mesh_object(matrix, material)?;
@@ -3648,6 +3697,7 @@ impl GpuRenderer {
                             wanted.push((ScenePass::Main, pkey));
                             (None, None)
                         };
+                        let first = draws.len();
                         push_instanced_draws(
                             geometry,
                             matrix,
@@ -3669,6 +3719,10 @@ impl GpuRenderer {
                             &mut draw_bytes,
                             &mut draws,
                         )?;
+                        if material.outline().is_some() {
+                            let hull = |draw| HullSource { draw, mesh, matrix, material };
+                            hulls.extend((first..draws.len()).map(hull));
+                        }
                     }
                     Object::Line { .. } | Object::LineSegments { .. } => {}
                     Object::Points {
@@ -3705,6 +3759,18 @@ impl GpuRenderer {
                     Object::Reflector { .. } | Object::ContactShadows { .. } | Object::Volume(_) => {}
                 }
             }
+        }
+        if !hulls.is_empty() {
+            let frame = HullFrame {
+                projection,
+                view_projection,
+                layout_height,
+                samples,
+                scene_clipped,
+                depth_format,
+                alignment,
+            };
+            self.push_hulls(&frame, &hulls, &instance_floats, &mut draws, &mut draw_bytes, &mut wanted);
         }
         draws.sort_by(|a, b| {
             a.render_order
@@ -5701,6 +5767,127 @@ impl GpuRenderer {
         }
     }
 
+    fn push_hulls(
+        &self,
+        frame: &HullFrame,
+        sources: &[HullSource<'_>],
+        instance_floats: &[f32],
+        draws: &mut Vec<PreparedDraw>,
+        draw_bytes: &mut Vec<u8>,
+        wanted: &mut Vec<(ScenePass, PipelineKey)>,
+    ) {
+        for &HullSource { draw: at, mesh, matrix, material } in sources {
+            let Some(outline) = outline::drawn(material, mesh) else { continue };
+            let (DrawMesh::Static(filled) | DrawMesh::Instanced { geometry: filled, .. }) = &draws[at].mesh else {
+                continue;
+            };
+            let geometry = if material.flat_shading {
+                let held = self.cache_read().get_geometry(mesh, Shape::Smooth);
+                held.unwrap_or_else(|| self.cache_write().geometry(&self.device, mesh, Shape::Smooth))
+            } else {
+                filled.clone()
+            };
+            let normals = self.weld_buffer(mesh, outline.normals_of(mesh));
+            let (instances, model, mirrored) = match &draws[at].mesh {
+                DrawMesh::Instanced { instances, .. } => {
+                    let first = &instance_floats[instances.start as usize * INSTANCE_FLOATS..][..16];
+                    let mirrored = Mat4::from_cols_slice(first).determinant() < 0.0;
+                    (Some(instances.clone()), Mat4::IDENTITY, mirrored)
+                }
+                _ => (None, *matrix, matrix.determinant() < 0.0),
+            };
+            let pipeline = match (instances.is_some(), mirrored) {
+                (false, false) => PipelineKind::Outline,
+                (false, true) => PipelineKind::OutlineMirrored,
+                (true, false) => PipelineKind::OutlineInstanced,
+                (true, true) => PipelineKind::OutlineInstancedMirrored,
+            };
+            let pipeline_key = PipelineKey {
+                samples: frame.samples,
+                kind: pipeline,
+                solid: false,
+                clipped: frame.scene_clipped || material_clipped(material),
+                depth_write: true,
+                color_write: true,
+                polygon_offset: None,
+                stencil: None,
+                depth_format: frame.depth_format,
+                soft: false,
+            };
+            let mut ink = Material {
+                color: outline.color.extend(1.0),
+                unlit: true,
+                clip_plane: material.clip_plane,
+                ..Material::default()
+            };
+            ink.set_clip_planes(material.clip_planes().to_vec());
+            let draw_offset = draw_bytes.len() as u32;
+            push_draw(draw_bytes, &ink, &model, mirrored, frame.alignment);
+            let scale = outline.pixel_scale(&frame.projection, frame.layout_height);
+            let settings = [scale, outline.max_width.unwrap_or(f32::MAX), outline.variation, 0.0];
+            let patch = &mut draw_bytes[draw_offset as usize + DRAW_EXTRA_PARAMS_OFFSET..][..size_of_val(&settings)];
+            patch.copy_from_slice(bytemuck::cast_slice(&settings));
+            let source = &draws[at];
+            let world_bounds = source.world_bounds.map(|[min, max]| {
+                let w = frame.view_projection.row(3);
+                let far = (0..8)
+                    .map(|corner| {
+                        let pick = |axis: usize| if corner >> axis & 1 == 0 { min[axis] } else { max[axis] };
+                        w.dot(Vec3::new(pick(0), pick(1), pick(2)).extend(1.0))
+                    })
+                    .fold(0.0f32, f32::max);
+                let reach = Vec3::splat(2.0 * outline.offset(scale, far, 1.0));
+                [min - reach, max + reach]
+            });
+            let hull = PreparedDraw {
+                range: 0..geometry.count,
+                mesh: DrawMesh::Hull { geometry, normals, instances },
+                maps: source.maps.clone(),
+                shader_maps: None,
+                pipeline,
+                pipeline_key,
+                stencil_ref: None,
+                render_order: source.render_order,
+                casts_shadow: false,
+                clipped: source.clipped,
+                draw_offset,
+                custom: None,
+                camera_dist_sq: source.camera_dist_sq,
+                world_bounds,
+            };
+            draws.push(hull);
+            wanted.push((ScenePass::Main, pipeline_key));
+        }
+    }
+
+    fn weld_buffer(&self, mesh: &Arc<Mesh>, normals: Arc<[Vec4]>) -> wgpu::Buffer {
+        let key = normals.as_ptr() as usize;
+        if let Some((_, _, buffer)) = self.cache_read().welds.get(&key) {
+            return buffer.clone();
+        }
+        let floats: Vec<[f32; 4]> = normals.iter().map(|normal| normal.to_array()).collect();
+        let buffer = init_buffer(
+            &self.device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("supermotion-3d outline normals"),
+                contents: bytemuck::cast_slice(&floats),
+                usage: wgpu::BufferUsages::VERTEX,
+            },
+        );
+        let mut cache = self.cache_write();
+        cache.welds.entry(key).or_insert((Arc::downgrade(mesh), normals, buffer)).2.clone()
+    }
+
+    fn outline_module(&self) -> &wgpu::ShaderModule {
+        self.outline_module.get_or_init(|| {
+            let source = concat!(include_str!("scene.wgsl"), include_str!("outline.wgsl"));
+            self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("supermotion-3d outline"),
+                source: wgpu::ShaderSource::Wgsl(filtered_wgsl(source, self.device.adapter_info().device_type)),
+            })
+        })
+    }
+
     fn scene_pipelines(
         &self,
         mut wanted: Vec<(ScenePass, PipelineKey)>,
@@ -5913,6 +6100,18 @@ impl GpuRenderer {
             | PipelineKind::CustomMultiply => {
                 unreachable!("custom shader materials compile their own pipeline")
             }
+            PipelineKind::Outline => {
+                ("vs_outline", position_layout(), false, "fs_outline", Some(wgpu::Face::Front), true, None)
+            }
+            PipelineKind::OutlineMirrored => {
+                ("vs_outline", position_layout(), false, "fs_outline", Some(wgpu::Face::Back), true, None)
+            }
+            PipelineKind::OutlineInstanced => {
+                ("vs_outline_instanced", position_layout(), true, "fs_outline", Some(wgpu::Face::Front), true, None)
+            }
+            PipelineKind::OutlineInstancedMirrored => {
+                ("vs_outline_instanced", position_layout(), true, "fs_outline", Some(wgpu::Face::Back), true, None)
+            }
         };
         // why: on Metal, culling back faces here instead of discarding them moves MSAA edge pixels.
         let (vs_entry, v_layout, fs_entry) = match (key.solid, instanced) {
@@ -5926,8 +6125,26 @@ impl GpuRenderer {
         );
         let buffers_single = [Some(v_layout.clone())];
         let buffers_instanced = [Some(v_layout), Some(instance_vertex_layout())];
-        let buffers: &[Option<wgpu::VertexBufferLayout<'_>>] =
-            if instanced { &buffers_instanced } else { &buffers_single };
+        let hull = matches!(
+            kind,
+            PipelineKind::Outline
+                | PipelineKind::OutlineMirrored
+                | PipelineKind::OutlineInstanced
+                | PipelineKind::OutlineInstancedMirrored
+        );
+        let buffers_hull = [buffers_single[0].clone(), Some(weld_layout()), Some(instance_vertex_layout())];
+        let buffers: &[Option<wgpu::VertexBufferLayout<'_>>] = match (hull, instanced) {
+            (true, true) => &buffers_hull,
+            (true, false) => &buffers_hull[..2],
+            (false, true) => &buffers_instanced,
+            (false, false) => &buffers_single,
+        };
+        let module = if hull {
+            self.outline_pipelines.fetch_add(1, Ordering::Relaxed);
+            self.outline_module()
+        } else {
+            &self.scene_module
+        };
         let fs_entry = if mrt && kind.is_layer() {
             match kind {
                 PipelineKind::Transparent | PipelineKind::TransparentNoDepth => "fs_main_focus",
@@ -5977,7 +6194,7 @@ impl GpuRenderer {
                 },
             ),
             vertex: wgpu::VertexState {
-                module: &self.scene_module,
+                module,
                 entry_point: Some(vs_entry),
                 compilation_options: Default::default(),
                 buffers,
@@ -5996,7 +6213,7 @@ impl GpuRenderer {
             )),
             multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
             fragment: Some(wgpu::FragmentState {
-                module: &self.scene_module,
+                module,
                 entry_point: Some(fs_entry),
                 compilation_options: Default::default(),
                 targets,
@@ -8801,6 +9018,10 @@ impl Cache {
             self.meshes.retain(|_, (mesh, _)| mesh.strong_count() > 0);
             self.prune_meshes_at = (self.meshes.len() * 2).max(FIRST_PRUNE);
         }
+        if self.welds.len() >= self.prune_welds_at.max(FIRST_PRUNE) {
+            self.welds.retain(|_, (mesh, ..)| mesh.strong_count() > 0);
+            self.prune_welds_at = (self.welds.len() * 2).max(FIRST_PRUNE);
+        }
         if self.bounds.len() >= self.prune_bounds_at.max(FIRST_PRUNE) {
             self.bounds.retain(|_, (mesh, _)| mesh.strong_count() > 0);
             self.prune_bounds_at = (self.bounds.len() * 2).max(FIRST_PRUNE);
@@ -9593,6 +9814,25 @@ fn record_instances(
                 }
             }
         }
+        DrawMesh::Hull { geometry, normals, instances: held } => {
+            let key = Arc::as_ptr(geometry) as usize;
+            if *bound_mesh != Some(key) {
+                pass.set_vertex_buffer(0, geometry.vertices.slice(..));
+                if let Some(indices) = &geometry.indices {
+                    pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+                }
+                *bound_mesh = Some(key);
+            }
+            pass.set_vertex_buffer(1, normals.slice(..));
+            match (held, instance_buffer) {
+                (None, _) => pass.draw_indexed(draw.range.clone(), 0, 0..1),
+                (Some(_), Some(buffer)) => {
+                    pass.set_vertex_buffer(2, buffer.slice());
+                    pass.draw_indexed(draw.range.clone(), 0, instances);
+                }
+                (Some(_), None) => {}
+            }
+        }
         DrawMesh::World => {
             if let Some(WorldBuffers { vertices, indices }) = world_buffer {
                 if *bound_mesh != Some(0) {
@@ -9785,6 +10025,10 @@ fn default_kind_depth_write(kind: PipelineKind) -> bool {
             | PipelineKind::OpaqueInstanced
             | PipelineKind::AlphaTest
             | PipelineKind::Reflector
+            | PipelineKind::Outline
+            | PipelineKind::OutlineMirrored
+            | PipelineKind::OutlineInstanced
+            | PipelineKind::OutlineInstancedMirrored
     )
 }
 
@@ -9838,6 +10082,24 @@ fn scene_has_stencil(scene: &Scene) -> bool {
         Object::Mesh { material, .. } | Object::InstancedMesh { material, .. } => material.stencil().is_some(),
         _ => false,
     })
+}
+
+fn position_layout() -> wgpu::VertexBufferLayout<'static> {
+    const POSITION: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Float32x3];
+    wgpu::VertexBufferLayout {
+        array_stride: (VERTEX_FLOATS * size_of::<f32>()) as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &POSITION,
+    }
+}
+
+fn weld_layout() -> wgpu::VertexBufferLayout<'static> {
+    const WELDED: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![1 => Float32x4];
+    wgpu::VertexBufferLayout {
+        array_stride: size_of::<Vec4>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &WELDED,
+    }
 }
 
 fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
@@ -10578,6 +10840,7 @@ fn unclipped_fs_entry(entry: &'static str) -> &'static str {
         "fs_transparent_double" => "fs_transparent_double_unclipped",
         "fs_transparent_focus" => "fs_transparent_focus_unclipped",
         "fs_transparent_double_focus" => "fs_transparent_double_focus_unclipped",
+        "fs_outline" => "fs_outline_unclipped",
         _ => entry,
     }
 }
@@ -10591,6 +10854,7 @@ fn shadow_face_is_empty(layer: &ShadowLayer, has_casters_in_frustum: bool) -> bo
 }
 
 const DRAW_MODEL_END: usize = 64;
+const DRAW_EXTRA_PARAMS_OFFSET: usize = 560;
 const DRAW_FLAGS_W_OFFSET: usize = 348;
 const DRAW_CLIP_PLANE_OFFSET: usize = 352;
 const DRAW_CLIP_PLANE_END: usize = 368;
@@ -10683,6 +10947,9 @@ fn shadow_layer_key(
             }
             DrawMesh::World => {
                 2u8.hash(&mut hasher);
+            }
+            DrawMesh::Hull { .. } => {
+                3u8.hash(&mut hasher);
             }
         }
         draw.range.start.hash(&mut hasher);

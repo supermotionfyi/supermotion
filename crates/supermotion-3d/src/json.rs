@@ -21,15 +21,16 @@ use crate::geometry;
 use crate::ik::{LookAt, Reach};
 use crate::lut::Lut3D;
 use crate::model::{Bind, ClipLayer, Cut, ModelAsset, Posing, Selector, unknown_name};
+use crate::outline::{self, Outline};
 use crate::path;
 use crate::procedural::{self, Kind, Procedural};
 use crate::scene::{
     AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, GodRays, Instance, LensBend, Light, LightKind,
     MAX_CLIP_PLANES, MAX_DOF_SAMPLES, MAX_GOBOS, MAX_IOR, MAX_PATH_BOUNCES, MAX_PATH_SAMPLES, MAX_POINT_ATTRIBUTES,
-    MAX_SHADER_MAPS, MAX_SHADER_UNIFORMS, MIN_DOF_SAMPLES, MIN_IOR, Material, Mesh, MotionBlur, Object, Output,
-    OutputColorSpace, PathTrace, PostFx, Scene, ShaderMaterial, ShaderUniformKind, ShadowMapType, Ssao, StencilFunc,
-    StencilOp, StencilState, Texture, TextureFilter, TextureWrap, ToneMapping, check_clip_plane, check_contact_shadows,
-    check_points, check_reflector, check_sprite, check_transform, rect_area_basis, srgb_color,
+    MAX_SHADER_MAPS, MAX_SHADER_UNIFORMS, MIN_DOF_SAMPLES, MIN_IOR, Material, Mesh, MotionBlur, Object, OutlineSlot,
+    Output, OutputColorSpace, PathTrace, PostFx, Scene, ShaderMaterial, ShaderUniformKind, ShadowMapType, Ssao,
+    StencilFunc, StencilOp, StencilState, Texture, TextureFilter, TextureWrap, ToneMapping, check_clip_plane,
+    check_contact_shadows, check_points, check_reflector, check_sprite, check_transform, rect_area_basis, srgb_color,
 };
 use crate::sdf::{
     self, DEFAULT_SDF_RESOLUTION, MAX_SDF_RESOLUTION, MIN_SDF_RESOLUTION, SdfColor, SdfColorZone, SdfNode, SdfOptions,
@@ -581,9 +582,14 @@ fn drawables(value: &Value, index: usize, assets: &mut dyn Assets, out: &mut Vec
     let cast = flag(fields.get("castShadow"), "castShadow", true).map_err(fail)?;
     let receive = flag(fields.get("receiveShadow"), "receiveShadow", true).map_err(fail)?;
     let start = out.len();
-    shapes(fields, component, index, assets, out)?;
+    let mut locals = Vec::new();
+    shapes(fields, component, index, assets, out, &mut locals)?;
     bend_objects(fields, &mut out[start..], assets).map_err(fail)?;
     cut_objects(fields, start, assets, out).map_err(fail)?;
+    if given(fields, "cut").is_some() {
+        locals.clear();
+    }
+    outline_objects(fields, &locals, &mut out[start..]).map_err(fail)?;
     for object in &mut out[start..] {
         match object {
             Object::Mesh { material, .. } | Object::InstancedMesh { material, .. } => {
@@ -597,6 +603,69 @@ fn drawables(value: &Value, index: usize, assets: &mut dyn Assets, out: &mut Vec
             | Object::Reflector { .. }
             | Object::ContactShadows { .. }
             | Object::Volume(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn parse_outline(value: &Value) -> Result<OutlineSlot> {
+    if value == &Value::Bool(false) {
+        return Ok(OutlineSlot::Off);
+    }
+    let fields = object(value, "outline")?;
+    let known = ["width", "color", "maxWidth", "variation"];
+    if let Some(name) = fields.keys().find(|name| !known.contains(&name.as_str())) {
+        return Err(Error::new(format!("outline takes width, color, maxWidth and variation, not \"{name}\"")));
+    }
+    let color = match given(fields, "color") {
+        None => Vec3::ZERO,
+        value => color3(value, "outline color")?,
+    };
+    let mut outline = Outline::new(positive(fields.get("width"), "outline width")?, color);
+    if let Some(value) = given(fields, "maxWidth") {
+        outline.max_width = Some(positive(Some(value), "outline maxWidth")?);
+    }
+    if let Some(value) = given(fields, "variation") {
+        outline.variation = unit(Some(value), "outline variation")?;
+    }
+    Ok(OutlineSlot::On(outline))
+}
+
+fn outline_objects(fields: &Map<String, Value>, locals: &[Mat4], objects: &mut [Object]) -> Result<()> {
+    let whole = given(fields, "meshOutline").map(parse_outline).transpose()?;
+    let mut outlined = Vec::new();
+    for (index, object) in objects.iter_mut().enumerate() {
+        let (Object::Mesh { mesh, matrix, material } | Object::InstancedMesh { mesh, matrix, material, .. }) = object
+        else {
+            continue;
+        };
+        if !mesh.laid_on.is_empty() {
+            continue;
+        }
+        if let Some(OutlineSlot::On(outline)) = &whole
+            && material.outline_unset()
+            && outline::conflict(material).is_none()
+        {
+            material.set_outline(Some(outline.clone()));
+        }
+        if material.outline().is_some() {
+            outlined.push((index, mesh.clone(), *matrix));
+        }
+    }
+    let Some(&(_, _, first)) = outlined.first() else { return Ok(()) };
+    let shared = outlined.iter().all(|(_, _, matrix)| *matrix == first);
+    let local = |index: usize| locals.get(index).copied().or_else(|| shared.then_some(Mat4::IDENTITY));
+    let together: Option<Vec<_>> =
+        outlined.iter().map(|(index, mesh, _)| local(*index).map(|local| (mesh.clone(), local))).collect();
+    let normals: Vec<_> = match together {
+        Some(parts) => outline::welded(&parts),
+        None => outlined.iter().flat_map(|(_, mesh, _)| outline::welded(&[(mesh.clone(), Mat4::IDENTITY)])).collect(),
+    };
+    for ((index, mesh, _), normals) in outlined.iter().zip(normals) {
+        if let Some(Object::Mesh { material, .. } | Object::InstancedMesh { material, .. }) = objects.get_mut(*index)
+            && let Some(outline) = material.outline_mut()
+        {
+            outline.normals = Some((Arc::as_ptr(mesh) as usize, normals));
         }
     }
     Ok(())
@@ -1170,6 +1239,7 @@ fn push_fur(first: usize, fields: &Map<String, Value>, assets: &mut dyn Assets, 
         material.texture = Some(coat);
         material.cast_shadow = false;
         material.fur = true;
+        material.set_outline(None);
         let (base, color) = (mesh.clone(), material.color);
         for level in 1..=fur.shells {
             let height = level as f32 / fur.shells as f32;
@@ -1301,6 +1371,7 @@ fn shapes(
     index: usize,
     assets: &mut dyn Assets,
     out: &mut Vec<Object>,
+    locals: &mut Vec<Mat4>,
 ) -> Result<()> {
     let fail = |error: Error| Error::new(format!("{component}: {}", error.message()));
     let Some(matrix) = baked_placement(fields, assets).map_err(fail)? else { return Ok(()) };
@@ -1328,7 +1399,14 @@ fn shapes(
                 let mut cloned = (*mesh).clone();
                 cloned.colors = colors;
                 cloned.check().map_err(fail)?;
-                mesh = Arc::new(cloned);
+                let outlined = given(fields, "meshOutline").is_some()
+                    || fields.get("material").and_then(|material| material.get("outline")).is_some();
+                mesh = if outlined {
+                    let key = MeshKey::hashed("colored", mesh_digest(&cloned));
+                    assets.mesh(key, &mut || Ok(std::mem::take(&mut cloned))).map_err(fail)?
+                } else {
+                    Arc::new(cloned)
+                };
             }
             if levels > 0 {
                 check_subdivided(mesh.triangle_count(), levels).map_err(fail)?;
@@ -1519,6 +1597,7 @@ fn shapes(
                 }
                 check_projection(&part.mesh, material).map_err(fail)?;
                 let material = material.clone();
+                locals.push(part.matrix);
                 let (mesh, matrix) = (part.mesh.clone(), matrix * part.matrix);
                 match &instances {
                     None => out.push(Object::Mesh { mesh, matrix, material }),
@@ -2598,6 +2677,9 @@ fn material_over(base: Material, value: Option<&Value>, assets: &mut dyn Assets)
     }
     if let Some(plane) = clip_plane(fields.get("clipPlane"))? {
         material.clip_plane = Some(plane);
+    }
+    if let Some(value) = fields.get("outline").filter(|value| !value.is_null()) {
+        material.set_outline_slot(parse_outline(value)?);
     }
     if let Some(value) = fields.get("clipPlanes").filter(|value| !value.is_null()) {
         material.set_clip_planes(clip_planes(Some(value), "material clipPlanes")?);
