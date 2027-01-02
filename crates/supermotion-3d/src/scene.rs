@@ -9,6 +9,7 @@ use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 use crate::icc::to_srgb;
 use crate::lut::Lut3D;
+use crate::outline::Outline;
 use crate::surface_maps::{SurfaceMap, SurfaceMaps};
 use crate::volume::Volume;
 
@@ -420,6 +421,7 @@ pub struct ShaderMaterial {
     pub maps: Vec<(String, Arc<Texture>)>,
     pub transparent: bool,
     pub surface: bool,
+    pub scene_depth: bool,
     pub(crate) point_attrs: Option<Arc<[String]>>,
     pub(crate) side_targets: u8,
 }
@@ -431,6 +433,7 @@ impl PartialEq for ShaderMaterial {
             && self.time.to_bits() == other.time.to_bits()
             && self.transparent == other.transparent
             && self.surface == other.surface
+            && self.scene_depth == other.scene_depth
             && self.uniform_layout == other.uniform_layout
             && self.point_attrs == other.point_attrs
             && self.side_targets == other.side_targets
@@ -468,6 +471,7 @@ impl ShaderMaterial {
             maps: Vec::new(),
             transparent: false,
             surface: false,
+            scene_depth: false,
             point_attrs: None,
             side_targets: 0,
         }
@@ -495,6 +499,9 @@ impl ShaderMaterial {
     pub(crate) fn check_point(&self, attr_names: &[&str]) -> Result<()> {
         if self.surface {
             return Err(Error::new("Points3D: surfaceMaterial is not supported on Points3D"));
+        }
+        if self.scene_depth {
+            return Err(Error::new("Points3D: sceneDepth is not supported on Points3D"));
         }
         if self.vertex_wgsl.is_some() {
             return Err(Error::new("Points3D: vertexWgsl is not supported on Points3D"));
@@ -1644,6 +1651,15 @@ pub(crate) struct MaterialExtras {
     pub(crate) data: Option<Box<crate::data::DataShade>>,
     pub(crate) light_mask: u128,
     pub(crate) soft: f32,
+    pub(crate) outline: OutlineSlot,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) enum OutlineSlot {
+    #[default]
+    Unset,
+    Off,
+    On(Outline),
 }
 
 impl MaterialExtras {
@@ -1664,6 +1680,7 @@ impl MaterialExtras {
             && self.data.is_none()
             && self.light_mask == u128::MAX
             && self.soft == 0.0
+            && matches!(self.outline, OutlineSlot::Unset)
     }
 }
 
@@ -1686,6 +1703,7 @@ impl Default for MaterialExtras {
             data: None,
             light_mask: u128::MAX,
             soft: 0.0,
+            outline: OutlineSlot::Unset,
         }
     }
 }
@@ -1882,6 +1900,36 @@ impl Material {
         }
         self.extras_mut().light_mask = light_mask;
         self.compact_extras();
+    }
+
+    pub fn outline(&self) -> Option<&Outline> {
+        match &self.extras.as_deref()?.outline {
+            OutlineSlot::On(outline) => Some(outline),
+            OutlineSlot::Unset | OutlineSlot::Off => None,
+        }
+    }
+
+    pub fn set_outline(&mut self, outline: Option<Outline>) {
+        self.set_outline_slot(outline.map_or(OutlineSlot::Unset, OutlineSlot::On));
+    }
+
+    pub(crate) fn set_outline_slot(&mut self, slot: OutlineSlot) {
+        if matches!(slot, OutlineSlot::Unset) && self.extras.is_none() {
+            return;
+        }
+        self.extras_mut().outline = slot;
+        self.compact_extras();
+    }
+
+    pub(crate) fn outline_unset(&self) -> bool {
+        self.extras.as_deref().is_none_or(|extras| matches!(extras.outline, OutlineSlot::Unset))
+    }
+
+    pub(crate) fn outline_mut(&mut self) -> Option<&mut Outline> {
+        match &mut self.extras.as_deref_mut()?.outline {
+            OutlineSlot::On(outline) => Some(outline),
+            OutlineSlot::Unset | OutlineSlot::Off => None,
+        }
     }
 
     pub fn soft(&self) -> f32 {
@@ -2193,6 +2241,20 @@ impl Material {
                 if present {
                     return Err(Error::new(format!("Material: soft cannot be combined with {name}")));
                 }
+            }
+        }
+        if let Some(outline) = self.outline() {
+            outline.check()?;
+            if let Some(name) = crate::outline::conflict(self) {
+                return Err(Error::new(format!("Material: outline cannot be combined with {name}")));
+            }
+        }
+        if let Some(shader) = self.shader.as_ref().filter(|shader| shader.scene_depth) {
+            if shader.surface {
+                return Err(Error::new("Material: sceneDepth cannot be combined with surface"));
+            }
+            if !(shader.transparent || matches!(self.blending, Blending::Additive | Blending::Multiply)) {
+                return Err(Error::new("Material: sceneDepth needs transparent, additive or multiply"));
             }
         }
         if self.clip_planes().len() > MAX_CLIP_PLANES {

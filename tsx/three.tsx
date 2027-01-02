@@ -162,6 +162,7 @@ export type ShaderMaterial3D = {
   maps?: Record<string, TextureSource3D>;
   transparent?: boolean;
   surface?: boolean;
+  sceneDepth?: boolean;
   defines?: Record<string, string | number | boolean>;
   includes?: Record<string, string>;
 };
@@ -191,6 +192,7 @@ export type ShaderMaterialOptions3D = {
   opacity?: number;
   renderOrder?: number;
   depthWrite?: boolean;
+  sceneDepth?: boolean;
   defines?: Record<string, string | number | boolean>;
   includes?: Record<string, string>;
 };
@@ -273,6 +275,14 @@ export type Material3D = {
   clipPlane?: [number, number, number, number] | null;
   clipPlanes?: [number, number, number, number][];
   shader?: ShaderMaterial3D | null;
+  outline?: Outline3D | false;
+};
+
+export type Outline3D = {
+  width: number;
+  color?: ColorInput3D;
+  maxWidth?: number;
+  variation?: number;
 };
 
 export type Instances3D = {
@@ -713,6 +723,7 @@ type MeshValues = Solid3D &
   Watched3D & {
     decals?: Decal3D[];
     fur?: Fur3D;
+    outline?: Outline3D | false;
     geometry?: Geometry;
     args?: number[];
     src?: string;
@@ -2274,6 +2285,7 @@ function shaderJson(component: string, shader: ShaderMaterial3D | null | undefin
   const out: Record<string, unknown> = { wgsl, time, transparent, uniforms };
   if (shader.maps !== undefined && shader.maps !== null) out.maps = shaderMapsJson(component, shader.maps);
   if (shader.surface !== undefined) out.surface = boolean(component, "material shader surface", shader.surface);
+  if (shader.sceneDepth !== undefined) out.sceneDepth = boolean(component, "material shader sceneDepth", shader.sceneDepth);
   if (shader.vertexWgsl !== undefined) {
     if (typeof shader.vertexWgsl !== "string" || shader.vertexWgsl.trim().length === 0) {
       throw new Error(`${component}: material shader vertexWgsl must be a non-empty string`);
@@ -2373,6 +2385,19 @@ function decalsJson(component: string, decals: Decal3D[]): Record<string, unknow
     ),
     size: vec3(component, "decal size", decal.size),
   }));
+}
+
+function outlineJson(component: string, outline: Outline3D | false | undefined): Record<string, unknown> | false | null {
+  if (outline === undefined || outline === null) return null;
+  if (outline === false) return false;
+  if (typeof outline !== "object" || Array.isArray(outline)) {
+    throw new Error(`${component}: outline must be an object with a width, or false`);
+  }
+  const out: Record<string, unknown> = { width: positive(component, "outline width", outline.width) };
+  if (outline.color !== undefined) out.color = colorInputJson(component, outline.color).slice(0, 3);
+  if (outline.maxWidth !== undefined) out.maxWidth = positive(component, "outline maxWidth", outline.maxWidth);
+  if (outline.variation !== undefined) out.variation = unit(component, "outline variation", outline.variation);
+  return out;
 }
 
 function materialJson(component: string, material: Material3D | null | undefined): Record<string, unknown> | null {
@@ -2482,6 +2507,7 @@ function materialJson(component: string, material: Material3D | null | undefined
     clipPlane: clipPlaneJson(component, material.clipPlane),
     clipPlanes: clipPlanesJson(component, "material clipPlanes", material.clipPlanes),
     shader: shaderJson(component, material.shader),
+    outline: outlineJson(component, material.outline),
   };
   const compact: Record<string, unknown> = {};
   for (const key in raw) {
@@ -4050,14 +4076,16 @@ export function Mesh(props: MeshProps): JSX.Element {
     const src = values.src;
     const primitive = primitiveJson(component, values);
     const colors = JSON.stringify(colorListJson(component, "colors", values.colors));
+    const outline = outlineJson(component, values.outline);
+    const inked = outline === null ? "" : `,"meshOutline":${JSON.stringify(outline)}`;
     if (src === undefined) {
       refuseModelProps(component, values);
-      return `"kind":"mesh","component":"Mesh",${primitive},"colors":${colors}`;
+      return `"kind":"mesh","component":"Mesh",${primitive},"colors":${colors}${inked}`;
     }
     const materials = JSON.stringify(materialOverridesJson(component, values.materialOverrides));
     const variant = values.variant === undefined ? null : modelName(component, "variant", "variant", values.variant);
     const look = `"variant":${JSON.stringify(variant)},"lights":${modelLights(component, values.lights)}`;
-    return `"kind":"model","component":"Mesh",${primitive},"colors":${colors},"materialOverrides":${materials},${look}`;
+    return `"kind":"model","component":"Mesh",${primitive},"colors":${colors},"materialOverrides":${materials},${look}${inked}`;
   };
   const pose: Part = () => {
     const baked = values.baked;
@@ -6171,6 +6199,7 @@ export function shaderMaterial(wgsl: string, options: ShaderMaterialOptions3D = 
       ...(options.uniforms !== undefined ? { uniforms: options.uniforms } : {}),
       ...(options.maps !== undefined ? { maps: options.maps } : {}),
       ...(options.transparent !== undefined ? { transparent: options.transparent } : {}),
+      ...(options.sceneDepth !== undefined ? { sceneDepth: options.sceneDepth } : {}),
     },
   };
   if (options.blending !== undefined) mat.blending = options.blending;

@@ -113,6 +113,7 @@ fn check_material_flags(material: &Material) -> Result<()> {
         ("lightMap", material.light_map().is_some()),
         ("gradientMap", material.gradient_map().is_some()),
         ("material.soft", material.soft() > 0.0),
+        ("outline", material.outline().is_some()),
     ] {
         if present {
             return refuse(name);

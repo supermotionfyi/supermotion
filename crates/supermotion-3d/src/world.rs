@@ -100,7 +100,8 @@ impl World {
             self.attributes.reserve(mesh.positions.len());
             self.positions.extend(mesh.positions.iter().map(|&position| matrix.transform_point3(position)));
             self.attributes.extend((0..mesh.positions.len()).map(|index| Attributes {
-                normal: (normal_matrix * mesh.normals[index]).normalize_or(Vec3::Y),
+                normal:
+                    mesh.normals.get(index).map_or(Vec3::Y, |&normal| (normal_matrix * normal).normalize_or(Vec3::Y)),
                 uv: mesh.uvs.get(index).copied().unwrap_or(Vec2::ZERO),
                 uv1: mesh.uvs1.get(index).copied().unwrap_or(Vec2::ZERO),
                 color: mesh.colors.get(index).copied().unwrap_or(Vec4::ONE) * tint,

@@ -1448,3 +1448,32 @@ fn conditional_children_inside_nested_group3d_and_mixed_siblings_update_across_f
     assert_eq!(red_pixels(&frames[1], QUARTER * 3, QUARTER), 0, "frame 10: nested Group3D thunk child unmounted");
     assert!(draw(4) == frames, "the worker count changes the pixels");
 }
+
+#[test]
+fn a_mesh_outline_and_a_material_outline_given_in_tsx_draw_ink() {
+    let stage = Stage::new();
+    std::fs::write(
+        stage.entry("outline.tsx"),
+        r##"import { mount } from "nsh";
+import { Composition, Mesh, Scene3D } from "supermotion";
+
+const paint = { color: "#00ff00", unlit: true };
+const ink = { width: 3, color: "#ff0000" };
+
+function Boxes() {
+  return (
+    <Scene3D width={96} height={54} background="#000000" camera={{ position: [0, 0, 6], target: [0, 0, 0] }}>
+      <Mesh geometry="box" position={[-1.2, 0, 0]} material={paint} outline={ink} />
+      <Mesh geometry="box" position={[1.2, 0, 0]} material={{ ...paint, outline: ink }} />
+    </Scene3D>
+  );
+}
+
+mount(() => <Composition id="outline" width={96} height={54} fps={10} durationInFrames={1} component={Boxes} />);
+"##,
+    )
+    .expect("writes the entry");
+    let image = &stage.render("outline.tsx", "outline", |_| {}).expect("renders")[0];
+    assert!(red_pixels(image, 0, 48) > 40, "the Mesh prop inks the left box");
+    assert!(red_pixels(image, 48, 48) > 40, "the material outline inks the right box");
+}
