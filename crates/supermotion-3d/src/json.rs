@@ -2951,6 +2951,7 @@ fn parse_shader_field(
     };
     shader.transparent = flag(fields.get("transparent"), "material shader transparent", false)?;
     shader.surface = flag(fields.get("surface"), "material shader surface", false)?;
+    shader.scene_depth = flag(fields.get("sceneDepth"), "material shader sceneDepth", false)?;
     match fields.get("uniforms").filter(|v| !v.is_null()) {
         None => {}
         Some(Value::Array(items)) => {

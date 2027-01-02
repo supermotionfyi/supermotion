@@ -307,6 +307,7 @@ pub struct GpuRenderer {
     transmission_layout: wgpu::BindGroupLayout,
     refraction_layout: wgpu::PipelineLayout,
     soft_layouts: [(wgpu::BindGroupLayout, wgpu::PipelineLayout); 2],
+    custom_depth_layouts: OnceLock<[wgpu::PipelineLayout; 2]>,
     mip_layout: wgpu::BindGroupLayout,
     mip_pipeline: OnceLock<wgpu::RenderPipeline>,
     backdrop_pipeline: wgpu::RenderPipeline,
@@ -507,6 +508,13 @@ struct CustomPipelineKey {
     stencil: Option<StencilState>,
     depth_format: wgpu::TextureFormat,
     pass: CustomPass,
+    scene_depth: bool,
+}
+
+impl CustomPipelineKey {
+    fn depth_samples(self) -> Option<u32> {
+        (self.scene_depth && matches!(self.pass, CustomPass::Scene | CustomPass::Focus)).then_some(self.samples)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -883,6 +891,7 @@ struct PreparedFrame {
     bloom: Option<PreparedBloom>,
     refraction_levels: Option<u32>,
     soft: Option<SoftDepth>,
+    scene_depth: bool,
     reflectors: Vec<PreparedReflector>,
     contacts: Vec<PreparedContact>,
     tone_bytes: [u8; TONE_BYTES],
@@ -1698,6 +1707,7 @@ impl GpuRenderer {
             transmission_layout,
             refraction_layout,
             soft_layouts,
+            custom_depth_layouts: OnceLock::new(),
             mip_layout,
             mip_pipeline: OnceLock::new(),
             backdrop_pipeline,
@@ -4218,7 +4228,10 @@ impl GpuRenderer {
         let writes_depth = |draw: &PreparedDraw| {
             draw.custom.map_or(draw.pipeline_key.depth_write, |(index, _)| custom_shaders[index].0.depth_write)
         };
-        let soft = draws.iter().any(|draw| draw.pipeline_key.soft).then(|| {
+        let scene_depth = draws
+            .iter()
+            .any(|draw| draw.custom.is_some_and(|(index, _)| custom_shaders[index].0.depth_samples().is_some()));
+        let soft = (scene_depth || draws.iter().any(|draw| draw.pipeline_key.soft)).then(|| {
             // why: WebGPU samples a bound depth attachment only when the pass leaves its depth and stencil read-only.
             if has_stencil || draws.iter().any(|draw| draw.pipeline.is_transparent() && writes_depth(draw)) {
                 SoftDepth::Copied
@@ -4363,6 +4376,7 @@ impl GpuRenderer {
             bloom,
             refraction_levels,
             soft,
+            scene_depth,
             reflectors,
             contacts,
             tone_bytes,
@@ -5336,6 +5350,9 @@ impl GpuRenderer {
                         if let Some(sg) = shader_groups_slice.get(draw_idx).and_then(Option::as_ref) {
                             pass.set_bind_group(2, sg, &[shader_offset]);
                         }
+                        if prepared.scene_depth {
+                            pass.set_bind_group(3, soft_group.as_ref(), &[]);
+                        }
                     } else if active != Some(draw.pipeline_key) {
                         pass.set_pipeline(if trans_mrt {
                             &prepared.focus_pipelines[&draw.pipeline_key]
@@ -6223,6 +6240,24 @@ impl GpuRenderer {
         })
     }
 
+    fn custom_depth_layout(&self, samples: u32) -> &wgpu::PipelineLayout {
+        let layouts = self.custom_depth_layouts.get_or_init(|| {
+            [0, 1].map(|index| {
+                self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("supermotion-3d"),
+                    bind_group_layouts: &[
+                        Some(&self.frame_layout),
+                        Some(&self.draw_layout),
+                        Some(&self.shader_params_layout),
+                        Some(&self.soft_layouts[index].0),
+                    ],
+                    immediate_size: 0,
+                })
+            })
+        });
+        &layouts[usize::from(samples > 1)]
+    }
+
     fn compile_custom_pipeline(&self, wgsl: &str, key: CustomPipelineKey) -> Result<wgpu::RenderPipeline> {
         // why: wgpu validation error scopes on one device must not interleave across threads.
         let _guard = self.shader_compile.lock().unwrap_or_else(PoisonError::into_inner);
@@ -6274,7 +6309,7 @@ impl GpuRenderer {
         };
         let (layout, vs_entries, fragment, depth_stencil) = match key.pass {
             CustomPass::Scene | CustomPass::Reflection | CustomPass::Focus | CustomPass::Sides { .. } => (
-                &self.custom_pipeline_layout,
+                key.depth_samples().map_or(&self.custom_pipeline_layout, |samples| self.custom_depth_layout(samples)),
                 ["nsh_vs_main", "nsh_vs_instanced"],
                 Some(shaded),
                 depth_state_ext(key.depth_format, key.depth_write, true, key.polygon_offset, key.stencil),
@@ -6427,6 +6462,7 @@ fn custom_pipeline_key(
             0 => CustomPass::Scene,
             count => CustomPass::Sides { count },
         },
+        scene_depth: shader.scene_depth,
     }
 }
 
@@ -7001,7 +7037,7 @@ fn vertex_reads(shader: &ShaderMaterial) -> VertexReads {
     if shader.surface || shader.point_attrs.is_some() || shader.vertex_wgsl.is_none() {
         return VertexReads::default();
     }
-    wgpu::naga::front::wgsl::parse_str(&compose_custom_wgsl(shader, VertexReads::ALL))
+    wgpu::naga::front::wgsl::parse_str(&compose_depth_wgsl(shader, VertexReads::ALL, None))
         .ok()
         .and_then(|module| vertex_input_reads(&module))
         .unwrap_or(VertexReads::ALL)
@@ -7039,6 +7075,103 @@ fn vertex_input_reads(module: &wgpu::naga::Module) -> Option<VertexReads> {
     }
     Some(reads)
 }
+
+fn compose_depth_wgsl(shader: &ShaderMaterial, reads: VertexReads, samples: Option<u32>) -> String {
+    let out = compose_custom_wgsl(shader, reads);
+    if !shader.scene_depth {
+        return out;
+    }
+    let (binding, stored) = match samples {
+        None => ("", NOTHING_BEHIND_WGSL),
+        Some(1) => ("@group(3) @binding(3) var nsh_depth: texture_depth_2d;\n", STORED_BEHIND_WGSL),
+        Some(_) => ("@group(3) @binding(2) var nsh_depth: texture_depth_multisampled_2d;\n", STORED_BEHIND_MS_WGSL),
+    };
+    let (screen_size, sample_depth) = if samples.is_some() {
+        (
+            "return vec2f(textureDimensions(nsh_depth));",
+            "let size = vec2i(textureDimensions(nsh_depth));
+    let texel = clamp(vec2i(_uv * vec2f(size)), vec2i(0), size - vec2i(1));
+    return textureLoad(nsh_depth, texel, 0);",
+        )
+    } else {
+        ("return vec2f(1.0);", "return 1.0;")
+    };
+    out.replacen(
+        "    clip_params: vec4f,\n}",
+        "    clip_params: vec4f,\n    sun_dir: vec4f,\n    sun_disc: vec4f,\n    depth_range: vec4f,\n}",
+        1,
+    )
+    .replacen(
+        "fn nsh_screen_size() -> vec2f {\n    return vec2f(1.0);\n}",
+        &format!("{binding}fn nsh_screen_size() -> vec2f {{\n    {screen_size}\n}}"),
+        1,
+    )
+    .replacen(
+        "fn nsh_sample_depth(_uv: vec2f) -> f32 {\n    return 1.0;\n}",
+        &format!("fn nsh_sample_depth(_uv: vec2f) -> f32 {{\n    {sample_depth}\n}}\n{stored}{SCENE_DEPTH_WGSL}"),
+        1,
+    )
+    .replacen(
+        "fn nsh_shade(input: nsh_VertexOut, front_facing: bool) -> vec4f {\n",
+        "fn nsh_shade(input: nsh_VertexOut, front_facing: bool) -> vec4f {\n    nsh_frag = input.clip;\n",
+        1,
+    )
+}
+
+const NOTHING_BEHIND_WGSL: &str = "
+fn nsh_stored_behind() -> f32 {
+    return 1.0;
+}
+";
+
+const STORED_BEHIND_WGSL: &str = "
+fn nsh_stored_behind() -> f32 {
+    return max(textureLoad(nsh_depth, vec2i(nsh_frag.xy), 0), nsh_frag.z);
+}
+";
+
+const STORED_BEHIND_MS_WGSL: &str = "
+fn nsh_stored_behind() -> f32 {
+    var nearest = 2.0;
+    for (var sample = 0; sample < i32(textureNumSamples(nsh_depth)); sample += 1) {
+        let stored = textureLoad(nsh_depth, vec2i(nsh_frag.xy), sample);
+        if stored >= nsh_frag.z {
+            nearest = min(nearest, stored);
+        }
+    }
+    return select(nearest, nsh_frag.z, nearest > 1.0);
+}
+";
+
+const SCENE_DEPTH_WGSL: &str = "
+var<private> nsh_frag: vec4f;
+
+fn nsh_view_distance(stored: f32) -> f32 {
+    let near = nsh_frame.depth_range.x;
+    let far = nsh_frame.depth_range.y;
+    let d = clamp(stored, 0.0, 1.0);
+    if nsh_frame.depth_range.z > 0.5 {
+        return near + d * (far - near);
+    }
+    return near * far / max(far - d * (far - near), 1e-6);
+}
+
+fn nsh_scene_depth() -> f32 {
+    return nsh_view_distance(nsh_stored_behind());
+}
+
+fn nsh_scene_behind(world: vec3f) -> vec4f {
+    let clip = nsh_frame.view_projection * vec4f(world, 1.0);
+    let at = nsh_view_distance(clip.z / clip.w);
+    let behind = nsh_scene_depth();
+    var point = nsh_frame.eye.xyz + (world - nsh_frame.eye.xyz) * (behind / at);
+    if nsh_frame.depth_range.z > 0.5 {
+        let m = nsh_frame.view_projection;
+        point = world + normalize(vec3f(m[0].z, m[1].z, m[2].z)) * (behind - at);
+    }
+    return vec4f(point, distance(point, world));
+}
+";
 
 fn compose_custom_wgsl(shader: &ShaderMaterial, reads: VertexReads) -> String {
     if shader.surface {
@@ -9342,7 +9475,7 @@ impl Cache {
             return Ok(self.custom_pipelines[&key].0.clone());
         }
         let reads = vertex_reads(shader);
-        let wgsl = compose_custom_wgsl(shader, reads);
+        let wgsl = compose_depth_wgsl(shader, reads, key.depth_samples());
         let pipe = renderer.with_compile_stack(|| renderer.compile_custom_pipeline(&wgsl, key))?;
         renderer.unsaved_pipelines.store(true, Ordering::Relaxed);
         self.custom_pipeline_compiles += 1;
@@ -13678,6 +13811,31 @@ mod tests {
         shader.uniform_layout = vec![("eye".to_owned(), crate::ShaderUniformKind::Vec3)];
         shader.vertex_wgsl = Some(vertex.into());
         shader
+    }
+
+    #[test]
+    fn scene_depth_leaves_unflagged_wgsl_and_keys_alone() {
+        let shade = "fn shade_custom(input: CustomInput) -> vec4f { return vec4f(1.0); }";
+        let plain = crate::ShaderMaterial::new(shade);
+        let reads = super::VertexReads::default();
+        assert_eq!(
+            super::compose_depth_wgsl(&plain, reads, None),
+            super::compose_custom_wgsl(&plain, reads),
+            "unflagged shader text changed"
+        );
+        let mut flagged = plain.clone();
+        flagged.scene_depth = true;
+        let material = crate::Material::default();
+        let key = |shader| {
+            super::custom_pipeline_key(shader, &material, 1, false, true, false, wgpu::TextureFormat::Depth32Float)
+        };
+        assert!(key(&plain) != key(&flagged), "the flag shares a pipeline");
+        assert_eq!(key(&plain).depth_samples(), None);
+        for samples in [None, Some(1), Some(4)] {
+            let wgsl = super::compose_depth_wgsl(&flagged, reads, samples);
+            wgpu::naga::front::wgsl::parse_str(&wgsl).expect("flagged WGSL parses");
+            assert_eq!(wgsl.contains("@group(3)"), samples.is_some(), "{samples:?}");
+        }
     }
 
     #[test]

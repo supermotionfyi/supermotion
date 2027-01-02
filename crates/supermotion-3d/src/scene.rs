@@ -421,6 +421,7 @@ pub struct ShaderMaterial {
     pub maps: Vec<(String, Arc<Texture>)>,
     pub transparent: bool,
     pub surface: bool,
+    pub scene_depth: bool,
     pub(crate) point_attrs: Option<Arc<[String]>>,
     pub(crate) side_targets: u8,
 }
@@ -432,6 +433,7 @@ impl PartialEq for ShaderMaterial {
             && self.time.to_bits() == other.time.to_bits()
             && self.transparent == other.transparent
             && self.surface == other.surface
+            && self.scene_depth == other.scene_depth
             && self.uniform_layout == other.uniform_layout
             && self.point_attrs == other.point_attrs
             && self.side_targets == other.side_targets
@@ -469,6 +471,7 @@ impl ShaderMaterial {
             maps: Vec::new(),
             transparent: false,
             surface: false,
+            scene_depth: false,
             point_attrs: None,
             side_targets: 0,
         }
@@ -496,6 +499,9 @@ impl ShaderMaterial {
     pub(crate) fn check_point(&self, attr_names: &[&str]) -> Result<()> {
         if self.surface {
             return Err(Error::new("Points3D: surfaceMaterial is not supported on Points3D"));
+        }
+        if self.scene_depth {
+            return Err(Error::new("Points3D: sceneDepth is not supported on Points3D"));
         }
         if self.vertex_wgsl.is_some() {
             return Err(Error::new("Points3D: vertexWgsl is not supported on Points3D"));
@@ -2241,6 +2247,14 @@ impl Material {
             outline.check()?;
             if let Some(name) = crate::outline::conflict(self) {
                 return Err(Error::new(format!("Material: outline cannot be combined with {name}")));
+            }
+        }
+        if let Some(shader) = self.shader.as_ref().filter(|shader| shader.scene_depth) {
+            if shader.surface {
+                return Err(Error::new("Material: sceneDepth cannot be combined with surface"));
+            }
+            if !(shader.transparent || matches!(self.blending, Blending::Additive | Blending::Multiply)) {
+                return Err(Error::new("Material: sceneDepth needs transparent, additive or multiply"));
             }
         }
         if self.clip_planes().len() > MAX_CLIP_PLANES {

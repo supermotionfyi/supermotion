@@ -162,6 +162,7 @@ export type ShaderMaterial3D = {
   maps?: Record<string, TextureSource3D>;
   transparent?: boolean;
   surface?: boolean;
+  sceneDepth?: boolean;
   defines?: Record<string, string | number | boolean>;
   includes?: Record<string, string>;
 };
@@ -191,6 +192,7 @@ export type ShaderMaterialOptions3D = {
   opacity?: number;
   renderOrder?: number;
   depthWrite?: boolean;
+  sceneDepth?: boolean;
   defines?: Record<string, string | number | boolean>;
   includes?: Record<string, string>;
 };
@@ -2283,6 +2285,7 @@ function shaderJson(component: string, shader: ShaderMaterial3D | null | undefin
   const out: Record<string, unknown> = { wgsl, time, transparent, uniforms };
   if (shader.maps !== undefined && shader.maps !== null) out.maps = shaderMapsJson(component, shader.maps);
   if (shader.surface !== undefined) out.surface = boolean(component, "material shader surface", shader.surface);
+  if (shader.sceneDepth !== undefined) out.sceneDepth = boolean(component, "material shader sceneDepth", shader.sceneDepth);
   if (shader.vertexWgsl !== undefined) {
     if (typeof shader.vertexWgsl !== "string" || shader.vertexWgsl.trim().length === 0) {
       throw new Error(`${component}: material shader vertexWgsl must be a non-empty string`);
@@ -6196,6 +6199,7 @@ export function shaderMaterial(wgsl: string, options: ShaderMaterialOptions3D = 
       ...(options.uniforms !== undefined ? { uniforms: options.uniforms } : {}),
       ...(options.maps !== undefined ? { maps: options.maps } : {}),
       ...(options.transparent !== undefined ? { transparent: options.transparent } : {}),
+      ...(options.sceneDepth !== undefined ? { sceneDepth: options.sceneDepth } : {}),
     },
   };
   if (options.blending !== undefined) mat.blending = options.blending;
